@@ -17,7 +17,7 @@ defmodule Explorer.Chain.Optimism.BridgeHistory do
   import Explorer.Chain, only: [select_repo: 1]
 
   alias Explorer.Application.Constants
-  alias Explorer.Chain.{Block, Data, Hash, Log, Transaction}
+  alias Explorer.Chain.{Block, Data, Hash, Transaction}
 
   alias Explorer.Chain.Optimism.{
     BridgeMessage,
@@ -497,14 +497,13 @@ defmodule Explorer.Chain.Optimism.BridgeHistory do
   defp withdrawal_replay_payloads([], _options), do: %{}
 
   defp withdrawal_replay_payloads(nonces, options) do
-    event = Withdrawal.message_passed_event()
-    message_passer = Withdrawal.message_passer()
-
     from(w in Withdrawal,
-      join: log in Log,
-      on:
-        log.transaction_hash == w.l2_transaction_hash and log.address_hash == ^message_passer and
-          log.first_topic == ^event and log.second_topic == fragment("numeric_to_bytea32(?)", w.msg_nonce),
+      as: :withdrawal,
+      join: l2_block in Block,
+      as: :l2_block,
+      on: w.l2_block_number == l2_block.number and l2_block.consensus == true,
+      inner_lateral_join: log in subquery(Withdrawal.message_passed_log_query()),
+      on: true,
       where: w.msg_nonce in ^nonces,
       select: {w.msg_nonce, w.hash, log.fourth_topic, log.data}
     )

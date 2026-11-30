@@ -100,9 +100,6 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
         []
 
       _ ->
-        event_topic = message_passed_event()
-        message_passer = message_passer()
-
         base_query =
           from(w in withdrawals(address_filter, paging_options),
             as: :withdrawal,
@@ -111,14 +108,12 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
             as: :l2_transaction,
             on: w.l2_transaction_hash == l2_transaction.hash,
             left_join: l2_block in Block,
+            as: :l2_block,
             on: w.l2_block_number == l2_block.number and l2_block.consensus == true,
             left_join: we in WithdrawalEvent,
             on: we.withdrawal_hash == w.hash and we.l1_event_type == :WithdrawalFinalized,
-            left_join: log in Log,
-            on:
-              log.transaction_hash == w.l2_transaction_hash and log.block_hash == l2_block.hash and
-                log.address_hash == ^message_passer and log.first_topic == ^event_topic and
-                log.second_topic == fragment("numeric_to_bytea32(?)", w.msg_nonce),
+            left_lateral_join: log in subquery(message_passed_log_query()),
+            on: true,
             select: %{
               msg_nonce: w.msg_nonce,
               hash: w.hash,
@@ -144,6 +139,36 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
         |> repo.all(timeout: :infinity)
         |> with_relays(repo)
     end
+  end
+
+  @doc """
+    Forms a subquery for the `MessagePassed` log of a withdrawal, for a lateral join. The outer query names the
+    withdrawal `:withdrawal` and its consensus block `:l2_block`. The subquery selects the log's `third_topic`,
+    `fourth_topic` and `data`, and nothing when the block or the log is not indexed.
+
+    The log is read from the logs of the withdrawal's transaction in that block. The planner takes the passer address
+    and the event topic for independent conditions, so it expects a row or two to match both, while every withdrawal of
+    the chain has such a log. A join on these conditions can then read all those logs through an index on the two
+    columns, which costs seconds on a cold cache. `OFFSET 0` keeps them out of the inner query, which selects by the
+    transaction and the block alone. `LIMIT 1` keeps the lookup per withdrawal (a nonce has one log).
+  """
+  @spec message_passed_log_query() :: Ecto.Query.t()
+  def message_passed_log_query do
+    transaction_logs =
+      from(log in Log,
+        where:
+          log.transaction_hash == parent_as(:withdrawal).l2_transaction_hash and
+            log.block_hash == parent_as(:l2_block).hash,
+        offset: 0
+      )
+
+    from(log in subquery(transaction_logs),
+      where:
+        log.address_hash == ^message_passer() and log.first_topic == ^message_passed_event() and
+          log.second_topic == fragment("numeric_to_bytea32(?)", parent_as(:withdrawal).msg_nonce),
+      limit: 1,
+      select: %{third_topic: log.third_topic, fourth_topic: log.fourth_topic, data: log.data}
+    )
   end
 
   @doc """
@@ -274,21 +299,17 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
   """
   @spec transaction_statuses(Hash.t()) :: [{non_neg_integer(), String.t(), map()}]
   def transaction_statuses(l2_transaction_hash) do
-    event_topic = message_passed_event()
-    message_passer = message_passer()
-
     query =
       from(w in __MODULE__,
+        as: :withdrawal,
         where: w.l2_transaction_hash == ^l2_transaction_hash,
         left_join: l2_block in Block,
+        as: :l2_block,
         on: w.l2_block_number == l2_block.number and l2_block.consensus == true,
         left_join: we in WithdrawalEvent,
         on: we.withdrawal_hash == w.hash and we.l1_event_type == :WithdrawalFinalized,
-        left_join: log in Log,
-        on:
-          log.transaction_hash == w.l2_transaction_hash and log.block_hash == l2_block.hash and
-            log.address_hash == ^message_passer and log.first_topic == ^event_topic and
-            log.second_topic == fragment("numeric_to_bytea32(msg_nonce)"),
+        left_lateral_join: log in subquery(message_passed_log_query()),
+        on: true,
         select: %{
           hash: w.hash,
           l2_block_number: w.l2_block_number,

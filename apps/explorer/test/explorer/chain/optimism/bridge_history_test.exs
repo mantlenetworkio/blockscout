@@ -8,7 +8,7 @@ defmodule Explorer.Chain.Optimism.BridgeHistoryTest do
     import Explorer.OptimismLegacyBridgeFixtures
 
     alias Explorer.Application.Constants
-    alias Explorer.Chain.Data
+    alias Explorer.Chain.{Data, Log}
 
     alias Explorer.Chain.Optimism.{
       BridgeHistory,
@@ -232,6 +232,22 @@ defmodule Explorer.Chain.Optimism.BridgeHistoryTest do
         assert failed_item.msg_data == %Data{bytes: message.data}
         assert failed_item.msg_gas_limit == message.gas_limit
         assert %{status: "Relayed", msg_data: nil, msg_gas_limit: nil} = relayed_item
+      end
+
+      test "a failed relay takes no replay payload from a MessagePassed log only a forked block holds" do
+        address = address_hash()
+        failed = insert_bridge_withdrawal(:eth, from: address)
+        insert_relay(failed.message_hash, :FailedRelayedMessage, :l1)
+        forked_block = insert(:block, number: failed.l2_block_number, consensus: false)
+        log = Repo.get_by!(Log, transaction_hash: failed.l2_transaction_hash)
+        Repo.insert!(%{log | block_hash: forked_block.hash})
+
+        Repo.delete_all(
+          from(l in Log, where: l.transaction_hash == ^failed.l2_transaction_hash and l.block_hash == ^log.block_hash)
+        )
+
+        assert [%{status: "Relay failed", msg_data: nil, msg_gas_limit: nil}] =
+                 BridgeHistory.withdrawals(address, limit: 10)
       end
 
       test "of two finalizations left by a reorged L1 block, the latest is reported" do

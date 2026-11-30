@@ -5,8 +5,9 @@ defmodule Explorer.Chain.Optimism.WithdrawalTest do
     use Explorer.DataCase, async: false
 
     alias Explorer.Application.Constants
-    alias Explorer.Chain.{Block, Log}
+    alias Explorer.Chain.{Block, Data, Log}
     alias Explorer.Chain.Cache.BackgroundMigrations
+    alias Explorer.Chain.Hash.{Address, Full}
     alias Explorer.Chain.Optimism.{OutputRoot, Withdrawal, WithdrawalEvent}
     alias Explorer.{PagingOptions, QueryPlanHelper, Repo}
     alias Explorer.TestHelper
@@ -120,6 +121,23 @@ defmodule Explorer.Chain.Optimism.WithdrawalTest do
 
         assert msg_log_data
       end
+
+      test "a MessagePassed log only a forked copy of the transaction left is not read" do
+        withdrawal = insert_op_withdrawal_with_message()
+        forked_block = insert(:block, number: withdrawal.l2_block_number, consensus: false)
+        copy_message_passed_log_into(withdrawal, forked_block)
+
+        Repo.delete_all(
+          from(log in Log,
+            where: log.transaction_hash == ^withdrawal.l2_transaction_hash and log.block_hash != ^forked_block.hash
+          )
+        )
+
+        assert [%{msg_log_data: nil}] = Withdrawal.list()
+
+        assert [{_nonce, _status, %{msg_log_data: nil}}] =
+                 Withdrawal.transaction_statuses(withdrawal.l2_transaction_hash)
+      end
     end
 
     describe "count/1" do
@@ -207,6 +225,95 @@ defmodule Explorer.Chain.Optimism.WithdrawalTest do
           assert list_plan =~ ~r/#{index}[^\n]*\n\s*Index Cond: [^\n]*msg_nonce < /
           assert count_plan =~ index
         end
+      end
+
+      test "an address page reads the MessagePassed log of each withdrawal through the withdrawal's transaction" do
+        use_production_logs_indexes()
+        insert_logs_of_other_transactions(5_000, 50)
+        address = address_hash()
+        withdrawal = insert_op_withdrawal_with_message()
+
+        Repo.update_all(from(w in Withdrawal, where: w.msg_nonce == ^withdrawal.msg_nonce),
+          set: [transfer_from_address_hash: address]
+        )
+
+        plan = QueryPlanHelper.plan("logs", fn -> Withdrawal.list(address_hash: address) end)
+
+        # not through the address and topic index, which the planner expects to hold a row or two of the 50
+        assert plan =~ ~r/Cond: \(+transaction_hash = \w+\.l2_transaction_hash/
+        refute plan =~ ~r/Cond: \(+address_hash = /
+        assert [%{msg_log_data: %Data{}}] = Withdrawal.list(address_hash: address)
+      end
+
+      # The logs indexes a deployment has once its heavy index migrations ran
+      defp use_production_logs_indexes do
+        Repo.query!("DROP INDEX IF EXISTS logs_address_hash_transaction_hash_index")
+        Repo.query!("DROP INDEX IF EXISTS logs_address_hash_index")
+
+        Repo.query!("""
+        CREATE INDEX IF NOT EXISTS logs_address_hash_first_topic_second_topic_block_number_index
+        ON logs (address_hash, first_topic, second_topic, block_number, index)
+        """)
+
+        Repo.query!("""
+        CREATE INDEX IF NOT EXISTS logs_address_hash_first_topic_block_number_index_index
+        ON logs (address_hash, first_topic, block_number, index)
+        """)
+
+        Repo.query!("CREATE INDEX IF NOT EXISTS logs_block_hash_index ON logs (block_hash)")
+      end
+
+      # One log in each of `other_count + message_passed_count` transactions, spread over 50 blocks: logs of other
+      # contracts and events, and `MessagePassed` logs of other withdrawals. Neither the passer address nor the event
+      # topic is then common, while every log that has one has the other.
+      defp insert_logs_of_other_transactions(other_count, message_passed_count) do
+        blocks = for _ <- 1..50, do: insert(:block)
+        from_address = insert(:address)
+        now = DateTime.utc_now()
+        {:ok, passer} = Address.cast(Withdrawal.message_passer())
+        {:ok, topic} = Full.cast(Withdrawal.message_passed_event())
+
+        logs =
+          for i <- 1..(other_count + message_passed_count) do
+            block = Enum.at(blocks, rem(i, 50))
+
+            transaction = %{
+              hash: transaction_hash().bytes,
+              nonce: i,
+              from_address_hash: from_address.hash.bytes,
+              gas: 21_000,
+              input: <<>>,
+              r: 1,
+              s: 1,
+              v: 1,
+              value: 0,
+              inserted_at: now,
+              updated_at: now
+            }
+
+            {address, first_topic} =
+              if i <= other_count,
+                do: {address_hash().bytes, transaction_hash().bytes},
+                else: {passer.bytes, topic.bytes}
+
+            {transaction,
+             %{
+               transaction_hash: transaction.hash,
+               block_hash: block.hash.bytes,
+               block_number: block.number,
+               index: 0,
+               address_hash: address,
+               first_topic: first_topic,
+               second_topic: transaction_hash().bytes,
+               data: <<>>,
+               inserted_at: now,
+               updated_at: now
+             }}
+          end
+
+        for {table, rows} <- [{"transactions", Enum.map(logs, &elem(&1, 0))}, {"logs", Enum.map(logs, &elem(&1, 1))}],
+            chunk <- Enum.chunk_every(rows, 1_000),
+            do: Repo.insert_all(table, chunk)
       end
 
       defp all_pages(address, key) do
