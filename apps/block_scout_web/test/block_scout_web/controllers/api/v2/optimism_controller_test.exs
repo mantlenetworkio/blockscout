@@ -8,7 +8,7 @@ defmodule BlockScoutWeb.API.V2.OptimismControllerTest do
 
   alias Explorer.Application.Constants
   alias Explorer.Chain.{Address, Data}
-  alias Explorer.Chain.Optimism.{Deposit, LegacyBridgeTransfer, OutputRoot, Withdrawal}
+  alias Explorer.Chain.Optimism.{Deposit, FrameSequence, LegacyBridgeTransfer, OutputRoot, Withdrawal}
   alias Explorer.Repo
   alias Explorer.TestHelper
 
@@ -392,6 +392,138 @@ defmodule BlockScoutWeb.API.V2.OptimismControllerTest do
         assert item["message_hash"] == to_string(withdrawal.migrated_message_hash)
         assert item["msg_data"] == to_string(withdrawal.migrated_msg_data)
         assert item["msg_gas_limit"] == Decimal.to_string(withdrawal.migrated_gas_limit, :normal)
+      end
+    end
+  end
+
+  describe "/optimism/deposits and /optimism/withdrawals with v1 items" do
+    if @chain_type == :optimism do
+      setup do
+        Explorer.OptimismLegacyBridgeFixtures.configure_legacy_bridges("sepolia")
+        Constants.set_constant_value(LegacyBridgeTransfer.validated_constant(), "true")
+        :ok
+      end
+
+      test "v1 deposits follow the v2 ones, page by their v0 hash and count in the total", %{conn: conn} do
+        v2 = insert(:op_deposit, l1_block_number: 5_000_000)
+        relay_transaction = :transaction |> insert(gas: Decimal.new(200_000)) |> with_block()
+        relayed = Explorer.OptimismLegacyBridgeFixtures.insert_legacy(:deposit, :mnt, %{block_number: 4_000_001})
+        pending = Explorer.OptimismLegacyBridgeFixtures.insert_legacy(:deposit, :eth, %{block_number: 4_000_000})
+
+        insert(:op_message_relay,
+          message_hash: relayed.message_hash,
+          chain: :l2,
+          transaction_hash: relay_transaction.hash
+        )
+
+        request = get(conn, "/api/v2/optimism/deposits", %{"items_count" => "50"})
+        assert %{"items" => [v2_item, relayed_item, pending_item]} = json_response(request, 200)
+
+        assert %{"is_legacy" => false} = v2_item
+        assert v2_item["l2_transaction_hash"] == to_string(v2.l2_transaction_hash)
+
+        assert %{
+                 "is_legacy" => true,
+                 "l1_block_number" => 4_000_001,
+                 "l1_transaction_origin" => nil,
+                 "l2_transaction_gas_limit" => "200000",
+                 "relay_status" => "Relayed",
+                 "msg_data" => nil
+               } = relayed_item
+
+        assert relayed_item["l2_transaction_hash"] == to_string(relay_transaction.hash)
+        assert relayed_item["l1_transaction_hash"] == to_string(relayed.transaction_hash)
+        assert relayed_item["message_hash"] == to_string(relayed.message_hash)
+
+        assert %{"is_legacy" => true, "l2_transaction_hash" => nil, "l2_transaction_gas_limit" => nil} = pending_item
+        assert pending_item["l1_transaction_hash"] == to_string(pending.transaction_hash)
+
+        # the page key of the last v2 deposit leads on to the v1 ones
+        assert %{"items" => [%{"is_legacy" => true}, %{"is_legacy" => true}]} =
+                 conn
+                 |> get("/api/v2/optimism/deposits", %{
+                   "l1_block_number" => "5000000",
+                   "transaction_hash" => to_string(v2.l2_transaction_hash)
+                 })
+                 |> json_response(200)
+
+        assert json_response(get(conn, "/api/v2/optimism/deposits/count"), 200) == 3
+
+        # the home page shows v2 deposits only
+        assert [home_item] = json_response(get(conn, "/api/v2/main-page/optimism-deposits"), 200)
+        assert home_item["l2_transaction_hash"] == to_string(v2.l2_transaction_hash)
+      end
+
+      test "the next page after a v1 deposit starts at its v0 hash", %{conn: conn} do
+        for block_number <- 4_000_000..4_000_050 do
+          Explorer.OptimismLegacyBridgeFixtures.insert_legacy(:deposit, :eth, %{
+            nonce: block_number,
+            block_number: block_number,
+            message_hash: transaction_hash()
+          })
+        end
+
+        assert %{"items" => first_items, "next_page_params" => next_page_params} =
+                 conn |> get("/api/v2/optimism/deposits") |> json_response(200)
+
+        assert length(first_items) == 50
+        assert %{"l1_block_number" => 4_000_001, "transaction_hash" => tie} = next_page_params
+        assert tie == List.last(first_items)["message_hash"]
+
+        assert %{"items" => [%{"l1_block_number" => 4_000_000}], "next_page_params" => nil} =
+                 conn |> get("/api/v2/optimism/deposits", next_page_params) |> json_response(200)
+      end
+
+      test "v1 withdrawals follow the v2 ones with version 0 nonces, no claim fields, and count in the total", %{
+        conn: conn
+      } do
+        # a real v2 withdrawal: its nonce carries version 1
+        v2 =
+          insert_op_withdrawal_with_message(
+            message_passed: Explorer.OptimismBridgeFixtures.withdrawal(:eth)["message_passed"]
+          )
+
+        for nonce <- [100_001, 100_000] do
+          Explorer.OptimismLegacyBridgeFixtures.insert_legacy(:withdrawal, :eth, %{nonce: nonce})
+        end
+
+        request = get(conn, "/api/v2/optimism/withdrawals")
+        assert %{"items" => [v2_item, v1_item, _], "next_page_params" => nil} = json_response(request, 200)
+
+        assert %{"is_legacy" => false} = v2_item
+        assert v2_item["msg_nonce_raw"] == Decimal.to_string(v2.msg_nonce, :normal)
+
+        assert %{
+                 "is_legacy" => true,
+                 "msg_nonce" => 100_001,
+                 "msg_nonce_raw" => "100001",
+                 "msg_nonce_version" => 0,
+                 "status" => "Waiting for state root",
+                 "msg_data" => nil,
+                 "msg_sender_address_hash" => nil,
+                 "msg_target_address_hash" => nil,
+                 "msg_value" => nil,
+                 "msg_gas_limit" => nil
+               } = v1_item
+
+        assert json_response(get(conn, "/api/v2/optimism/withdrawals/count"), 200) == 3
+      end
+    end
+  end
+
+  describe "/optimism/batches/count" do
+    if @chain_type == :optimism do
+      test "counts the batches the list shows", %{conn: conn} do
+        for {id, view_ready} <- [{1, true}, {2, true}, {3, true}, {4, false}] do
+          Repo.insert!(%FrameSequence{
+            id: id,
+            l1_transaction_hashes: [],
+            l1_timestamp: DateTime.utc_now(),
+            view_ready: view_ready
+          })
+        end
+
+        assert json_response(get(conn, "/api/v2/optimism/batches/count"), 200) == 3
       end
     end
   end

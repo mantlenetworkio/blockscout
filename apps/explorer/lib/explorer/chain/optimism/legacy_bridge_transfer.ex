@@ -4,12 +4,16 @@ defmodule Explorer.Chain.Optimism.LegacyBridgeTransfer do
     rebuilt from chain data by `Indexer.Fetcher.Optimism.LegacyBridge` and decoded by
     `Explorer.Chain.Optimism.LegacyBridgeMessage`.
 
-    The rows live apart from `op_deposits` / `op_withdrawals`, so that the upstream fetchers and explorer pages never
-    see them; the bridge history (`Explorer.Chain.Optimism.BridgeHistory`) serves them once they are validated.
+    The rows live apart from `op_deposits` / `op_withdrawals`, so that the upstream fetchers never see them. Once they
+    are validated, the bridge history (`Explorer.Chain.Optimism.BridgeHistory`) and the explorer's deposit and
+    withdrawal lists (`Explorer.Chain.Optimism.Deposit`, `Explorer.Chain.Optimism.Withdrawal`) serve them.
   """
 
   use Explorer.Schema
 
+  import Explorer.Chain, only: [select_repo: 1]
+
+  alias Explorer.Application.Constants
   alias Explorer.Chain.{Data, Hash}
   alias Explorer.Repo
 
@@ -59,6 +63,149 @@ defmodule Explorer.Chain.Optimism.LegacyBridgeTransfer do
   """
   @spec validated_constant() :: String.t()
   def validated_constant, do: @validated_constant
+
+  @doc """
+    Tells whether the v1 history is served: only once its backfill is validated against the chain.
+
+    ## Parameters
+    - `options`: `[api?: true]` to read from the replica.
+  """
+  @spec served?(keyword()) :: boolean()
+  def served?(options \\ []), do: Constants.get_constant_value(@validated_constant, options) == "true"
+
+  @doc """
+    Forms the query of a page of v1 deposits, newest first: `(block_number, message_hash)` descending, the v0 message
+    hash breaking ties within an L1 block. It selects `block_number`, `message_hash`, `transaction_hash` and `timestamp`.
+
+    ## Parameters
+    - `address_hash`: `nil` for all deposits, or an address to take the deposits it sent or received.
+    - `paging_key`: `nil`, or the `{block_number, message_hash}` of the last deposit of the previous page.
+    - `limit`: The page size.
+  """
+  @spec deposits_page_query(Hash.Address.t() | nil, {non_neg_integer(), Hash.Full.t()} | nil, pos_integer()) ::
+          Ecto.Query.t()
+  def deposits_page_query(nil, paging_key, limit), do: deposit_side(nil, paging_key, limit)
+
+  # One index range per side of the address; UNION also drops the second copy of a deposit sent to oneself
+  def deposits_page_query(address_hash, paging_key, limit) do
+    [sent, received] =
+      for column <- [:transfer_from_address_hash, :transfer_to_address_hash],
+          do: deposit_side({column, address_hash}, paging_key, limit)
+
+    from(t in subquery(union(from(t in subquery(sent)), ^from(t in subquery(received)))),
+      order_by: [desc: t.block_number, desc: t.message_hash],
+      limit: ^limit
+    )
+  end
+
+  defp deposit_side(address_filter, paging_key, limit) do
+    from(t in __MODULE__,
+      order_by: [desc: t.block_number, desc: t.message_hash],
+      limit: ^limit,
+      select: %{
+        block_number: t.block_number,
+        message_hash: t.message_hash,
+        transaction_hash: t.transaction_hash,
+        timestamp: t.timestamp
+      }
+    )
+    |> where_direction(:deposit)
+    |> where_address(address_filter)
+    |> deposits_after(paging_key)
+  end
+
+  defp deposits_after(query, nil), do: query
+
+  # A row comparison lets Postgres start the index range right at the page key
+  defp deposits_after(query, {block_number, message_hash}) do
+    where(
+      query,
+      [t],
+      fragment(
+        "(?, ?) < (?, ?)",
+        t.block_number,
+        t.message_hash,
+        type(^block_number, :integer),
+        type(^message_hash, Hash.Full)
+      )
+    )
+  end
+
+  @doc """
+    Forms the query of a page of v1 withdrawals, by nonce descending, selecting the whole rows.
+
+    ## Parameters
+    - `address_hash`: `nil` for all withdrawals, or an address to take the withdrawals it sent or received.
+    - `paging_key`: `nil`, or the nonce of the last withdrawal of the previous page.
+    - `limit`: The page size.
+  """
+  @spec withdrawals_page_query(Hash.Address.t() | nil, non_neg_integer() | Decimal.t() | nil, pos_integer()) ::
+          Ecto.Query.t()
+  def withdrawals_page_query(nil, paging_key, limit), do: withdrawal_side(nil, paging_key, limit)
+
+  def withdrawals_page_query(address_hash, paging_key, limit) do
+    [sent, received] =
+      for column <- [:transfer_from_address_hash, :transfer_to_address_hash],
+          do: withdrawal_side({column, address_hash}, paging_key, limit)
+
+    from(t in subquery(union(from(t in subquery(sent)), ^from(t in subquery(received)))),
+      order_by: [desc: t.nonce],
+      limit: ^limit
+    )
+  end
+
+  defp withdrawal_side(address_filter, paging_key, limit) do
+    query =
+      from(t in __MODULE__, order_by: [desc: t.nonce], limit: ^limit)
+      |> where_direction(:withdrawal)
+      |> where_address(address_filter)
+
+    if is_nil(paging_key), do: query, else: where(query, [t], t.nonce < ^paging_key)
+  end
+
+  @doc """
+    Returns the number of v1 deposits or withdrawals, or 0 while the v1 history is not served.
+
+    ## Parameters
+    - `direction`: `:deposit` or `:withdrawal`.
+    - `address_hash`: `nil` for all of them, or an address to count the ones it sent or received.
+    - `options`: `[api?: true]` to read from the replica.
+  """
+  @spec count(:deposit | :withdrawal, Hash.Address.t() | nil, keyword()) :: non_neg_integer()
+  def count(direction, address_hash, options \\ []) do
+    if served?(options), do: served_count(direction, address_hash, select_repo(options)), else: 0
+  end
+
+  # The validation found the withdrawal nonces without a gap, so their span is their number: two primary key probes
+  # instead of reading the hundreds of thousands of entries of mainnet
+  defp served_count(:withdrawal, nil, repo) do
+    from(t in __MODULE__, select: {min(t.nonce), max(t.nonce)})
+    |> where_direction(:withdrawal)
+    |> repo.one(timeout: :infinity)
+    |> case do
+      {nil, nil} -> 0
+      {min, max} -> max |> Decimal.sub(min) |> Decimal.to_integer() |> Kernel.+(1)
+    end
+  end
+
+  # Deposit nonces may skip (the L1 queue also took direct enqueues), so the deposits are counted
+  defp served_count(direction, address_hash, repo) do
+    __MODULE__
+    |> where_direction(direction)
+    |> where_address(address_hash && {:any, address_hash})
+    |> repo.aggregate(:count, timeout: :infinity)
+  end
+
+  # A literal, so that the partial indexes of the direction serve any plan, generic ones included
+  defp where_direction(query, :deposit), do: where(query, [t], fragment("? = 'deposit'", t.direction))
+  defp where_direction(query, :withdrawal), do: where(query, [t], fragment("? = 'withdrawal'", t.direction))
+
+  defp where_address(query, nil), do: query
+
+  defp where_address(query, {:any, address_hash}),
+    do: where(query, [t], t.transfer_from_address_hash == ^address_hash or t.transfer_to_address_hash == ^address_hash)
+
+  defp where_address(query, {column, address_hash}), do: where(query, [t], field(t, ^column) == ^address_hash)
 
   @doc """
     Inserts rows, replacing the stored row of the same direction and nonce, so that the backfill can repeat a range.

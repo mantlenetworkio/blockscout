@@ -8,7 +8,7 @@ defmodule Explorer.Chain.Optimism.Deposit do
 
   alias Explorer.Chain.Cache.BackgroundMigrations
   alias Explorer.Chain.{Data, Hash, Transaction}
-  alias Explorer.Chain.Optimism.MessageRelay
+  alias Explorer.Chain.Optimism.{LegacyBridgeTransfer, MessageRelay}
   alias Explorer.PagingOptions
 
   @required_attrs ~w(l1_block_number l1_transaction_hash l1_transaction_origin l2_transaction_hash)a
@@ -97,6 +97,13 @@ defmodule Explorer.Chain.Optimism.Deposit do
 
   Each item also carries the L2 relay result of its message (`message_hash`, `relay_status`, `relay_transaction_hash`)
   and what a replay needs (`msg_data`, `msg_target_address_hash`), all read with one query per page.
+
+  On Mantle mainnet and Sepolia the list goes on with the v1 (pre-Bedrock) deposits
+  (`Explorer.Chain.Optimism.LegacyBridgeTransfer`, `is_legacy: true`) once their backfill is validated, unless
+  `legacy?: false` is given or the address filter is still the L1 origin, which v1 rows do not store. They take the
+  same order, the v0 message hash in place of the L2 transaction hash, and sit in L1 blocks older than any v2 deposit.
+  A v1 deposit has no L1 origin; its L2 transaction is the one that relayed it, so it has none (and no gas limit)
+  until it is relayed; and the v2 messenger cannot replay it.
   """
   @spec list :: [__MODULE__.t()]
   def list(options \\ []) do
@@ -121,25 +128,79 @@ defmodule Explorer.Chain.Optimism.Deposit do
               l2_transaction_hash: d.l2_transaction_hash,
               l2_transaction_gas_limit: t.gas,
               l2_transaction_to_address_hash: t.to_address_hash,
-              l2_transaction_input: t.input
+              l2_transaction_input: t.input,
+              is_legacy: false
             },
             order_by: [desc: d.l1_block_number, desc: d.l2_transaction_hash]
           )
 
         repo = select_repo(options)
 
-        base_query
-        |> filter_by_origin(address_filter)
-        |> page_deposits(paging_options)
-        |> limit(^paging_options.page_size)
-        |> repo.all(timeout: :infinity)
+        deposits =
+          base_query
+          |> filter_by_origin(address_filter)
+          |> page_deposits(paging_options)
+          |> limit(^paging_options.page_size)
+          |> repo.all(timeout: :infinity)
+
+        legacy_deposits =
+          if page_above_legacy_range?(deposits, paging_options.page_size),
+            do: [],
+            else: legacy_deposits(address_filter, paging_options, options)
+
+        (deposits ++ legacy_deposits)
+        |> Enum.sort_by(&{&1.l1_block_number, tie(&1).bytes}, :desc)
+        |> Enum.take(paging_options.page_size)
         |> with_relays(repo)
     end
   end
 
+  # Every v1 deposit sits at or below the last L1 block of the legacy range, so a full page of v2 deposits above that
+  # block leaves no room for one. Without the range configured, the v1 deposits are read and merged.
+  defp page_above_legacy_range?(deposits, page_size) do
+    l1_end_block = Application.get_env(:indexer, Indexer.Fetcher.Optimism.LegacyBridge, [])[:l1_end_block]
+
+    length(deposits) == page_size and is_integer(l1_end_block) and List.last(deposits).l1_block_number > l1_end_block
+  end
+
+  # The v1 deposits after the page key, at most a page of them. The page is cut after merging them with the v2 ones.
+  defp legacy_deposits({:origin, _address_hash}, _paging_options, _options), do: []
+
+  defp legacy_deposits(address_filter, %PagingOptions{key: key, page_size: page_size}, options) do
+    if Keyword.get(options, :legacy?, true) and LegacyBridgeTransfer.served?(options) do
+      address_filter
+      |> filter_address()
+      |> LegacyBridgeTransfer.deposits_page_query(key, page_size)
+      |> select_repo(options).all(timeout: :infinity)
+      |> Enum.map(fn row ->
+        %{
+          l1_block_number: row.block_number,
+          l1_block_timestamp: row.timestamp,
+          l1_transaction_hash: row.transaction_hash,
+          l1_transaction_origin: nil,
+          l2_transaction_hash: nil,
+          l2_transaction_gas_limit: nil,
+          message_hash: row.message_hash,
+          is_legacy: true
+        }
+      end)
+    else
+      []
+    end
+  end
+
+  defp filter_address({:transfer, address_hash}), do: address_hash
+  defp filter_address(nil), do: nil
+
+  # What a deposit is ordered and paged by after its L1 block: its L2 transaction hash, or the v0 message hash of a v1
+  # deposit
+  defp tie(%{is_legacy: true, message_hash: message_hash}), do: message_hash
+  defp tie(%{l2_transaction_hash: l2_transaction_hash}), do: l2_transaction_hash
+
   @doc """
     Returns the number of deposits. Unlike `list/1`, it includes the deposits whose L2 transaction failed or is not
-    indexed yet: leaving them out would take a lookup in `transactions` for each deposit.
+    indexed yet: leaving them out would take a lookup in `transactions` for each deposit. It includes the v1 deposits
+    `list/1` serves, pending ones too.
 
     ## Parameters
     - `options`: A keyword list of options:
@@ -152,12 +213,20 @@ defmodule Explorer.Chain.Optimism.Deposit do
   """
   @spec count(list()) :: non_neg_integer()
   def count(options \\ []) do
-    options
-    |> Keyword.get(:address_hash)
-    |> address_filter()
-    |> count_query()
-    |> select_repo(options).aggregate(:count)
+    address_filter = options |> Keyword.get(:address_hash) |> address_filter()
+
+    v2_count =
+      address_filter
+      |> count_query()
+      |> select_repo(options).aggregate(:count)
+
+    v2_count + legacy_count(address_filter, options)
   end
+
+  defp legacy_count({:origin, _address_hash}, _options), do: 0
+
+  defp legacy_count(address_filter, options),
+    do: LegacyBridgeTransfer.count(:deposit, filter_address(address_filter), options)
 
   # The count reads `op_deposits` alone. Probing `transactions` for each deposit, to leave out the ones `list/1` does
   # not show, took 7.8 s for 1,030 deposits with a cold cache. An address's deposits are counted from the two transfer
@@ -209,7 +278,8 @@ defmodule Explorer.Chain.Optimism.Deposit do
 
   # Adds the L2 relay result of each deposit (one query for the page, from `repo`, the one the deposits were read from)
   # and, for deposits relayed by the L2CrossDomainMessenger, the replay transaction data: the L2 transaction input and
-  # its target.
+  # its target. A v1 deposit gets the transaction that relayed it as its L2 transaction, with its gas limit (one more
+  # query, only for a page with relayed v1 deposits).
   @spec with_relays([map()], module()) :: [map()]
   defp with_relays(deposits, repo) do
     messenger = MessageRelay.l2_cross_domain_messenger()
@@ -221,13 +291,15 @@ defmodule Explorer.Chain.Optimism.Deposit do
       |> Enum.uniq()
       |> MessageRelay.summaries(:l2, repo: repo)
 
+    relay_gas_limits = legacy_relay_gas_limits(deposits, summaries, repo)
+
     deposits
     |> Enum.zip(message_hashes)
     |> Enum.map(fn {deposit, message_hash} ->
       summary = Map.get(summaries, message_hash, %{})
 
       {msg_data, msg_target_address_hash} =
-        if is_nil(message_hash),
+        if is_nil(message_hash) or deposit.is_legacy,
           do: {nil, nil},
           else: {deposit.l2_transaction_input, deposit.l2_transaction_to_address_hash}
 
@@ -240,8 +312,41 @@ defmodule Explorer.Chain.Optimism.Deposit do
         msg_data: msg_data,
         msg_target_address_hash: msg_target_address_hash
       })
+      |> with_legacy_relay_transaction(summary[:transaction_hash], relay_gas_limits)
     end)
   end
+
+  defp legacy_relay_gas_limits(deposits, summaries, repo) do
+    deposits
+    |> Enum.flat_map(fn
+      %{is_legacy: true, message_hash: message_hash} ->
+        List.wrap(summaries[message_hash][:transaction_hash])
+
+      _deposit ->
+        []
+    end)
+    |> case do
+      [] ->
+        %{}
+
+      transaction_hashes ->
+        from(t in Transaction, where: t.hash in ^transaction_hashes, select: {t.hash, t.gas})
+        |> repo.all(timeout: :infinity)
+        |> Map.new()
+    end
+  end
+
+  defp with_legacy_relay_transaction(%{is_legacy: true} = deposit, relay_transaction_hash, gas_limits),
+    do: %{
+      deposit
+      | l2_transaction_hash: relay_transaction_hash,
+        l2_transaction_gas_limit: Map.get(gas_limits, relay_transaction_hash)
+    }
+
+  defp with_legacy_relay_transaction(deposit, _relay_transaction_hash, _gas_limits), do: deposit
+
+  # A v1 deposit was relayed by the legacy L2 messenger under its v0 hash.
+  defp relay_message_hash(%{is_legacy: true, message_hash: message_hash}, _messenger), do: message_hash
 
   # The L2 transaction of a deposit relayed by the L2CrossDomainMessenger calls its relayMessage, so the input is the
   # calldata whose keccak256 the messenger emits.

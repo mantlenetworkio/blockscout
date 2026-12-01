@@ -188,7 +188,8 @@ defmodule BlockScoutWeb.API.V2.OptimismView do
             "relay_status" => deposit_relay_status(deposit.relay_status),
             "relay_transaction_hash" => deposit.relay_transaction_hash,
             "msg_data" => deposit.msg_data,
-            "msg_target_address_hash" => deposit.msg_target_address_hash
+            "msg_target_address_hash" => deposit.msg_target_address_hash,
+            "is_legacy" => deposit.is_legacy
           }
         end),
       next_page_params: next_page_params
@@ -263,7 +264,8 @@ defmodule BlockScoutWeb.API.V2.OptimismView do
             "challenge_period_end" => w.challenge_period_end,
             "portal_contract_address_hash" => portal_contract_address_hash,
             "message_hash" => w.message_hash,
-            "relay_transaction_hash" => w.relay_transaction_hash
+            "relay_transaction_hash" => w.relay_transaction_hash,
+            "is_legacy" => w.is_legacy
           }
           |> Map.merge(msg_fields)
         end),

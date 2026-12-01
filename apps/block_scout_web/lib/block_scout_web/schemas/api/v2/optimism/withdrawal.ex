@@ -10,11 +10,14 @@ defmodule BlockScoutWeb.Schemas.API.V2.Optimism.Withdrawal do
 
   OpenApiSpex.schema(%{
     title: "OptimismWithdrawal",
-    description: "Optimism Withdrawal struct.",
+    description:
+      "Optimism Withdrawal struct. A Mantle v1 (pre-Bedrock) withdrawal (`is_legacy`) has a version 0 nonce and no " <>
+        "`MessagePassed` fields (`msg_*`), so it cannot be claimed from the explorer.",
     type: :object,
     properties: %{
       challenge_period_end: General.TimestampNullable,
       from: AddressNullable,
+      is_legacy: %Schema{type: :boolean, nullable: false},
       l1_transaction_hash: General.FullHashNullable,
       l2_timestamp: General.TimestampNullable,
       l2_transaction_hash: General.FullHash,
@@ -48,6 +51,7 @@ defmodule BlockScoutWeb.Schemas.API.V2.Optimism.Withdrawal do
     required: [
       :challenge_period_end,
       :from,
+      :is_legacy,
       :l1_transaction_hash,
       :l2_timestamp,
       :l2_transaction_hash,

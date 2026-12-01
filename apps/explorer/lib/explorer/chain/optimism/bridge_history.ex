@@ -16,7 +16,6 @@ defmodule Explorer.Chain.Optimism.BridgeHistory do
   import Ecto.Query
   import Explorer.Chain, only: [select_repo: 1]
 
-  alias Explorer.Application.Constants
   alias Explorer.Chain.{Block, Data, Hash, Transaction}
 
   alias Explorer.Chain.Optimism.{
@@ -120,9 +119,7 @@ defmodule Explorer.Chain.Optimism.BridgeHistory do
   end
 
   # The v1 history is served only once its backfill is validated against the chain
-  defp legacy_served?(options) do
-    Constants.get_constant_value(LegacyBridgeTransfer.validated_constant(), options) == "true"
-  end
+  defp legacy_served?(options), do: LegacyBridgeTransfer.served?(options)
 
   # Reads the relays from `repo`, the one the rows were read from
   defp relay_summaries(message_hashes, chain, repo) do

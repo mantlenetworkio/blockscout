@@ -10,7 +10,7 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
   alias Explorer.Chain
   alias Explorer.Chain.{Block, Data, Hash, Log, Transaction}
   alias Explorer.Chain.Cache.BackgroundMigrations
-  alias Explorer.Chain.Optimism.{DisputeGame, MessageRelay, OutputRoot, WithdrawalEvent}
+  alias Explorer.Chain.Optimism.{DisputeGame, LegacyBridgeTransfer, MessageRelay, OutputRoot, WithdrawalEvent}
   alias Explorer.{Helper, PagingOptions, Repo}
 
   @game_status_defender_wins 2
@@ -89,6 +89,12 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
 
   Each item also carries the relay result of its message: `message_hash`, `relay_status` (`:relayed`, `:failed`, or
   nil) and `relay_transaction_hash`, all read with one query per page.
+
+  On Mantle mainnet and Sepolia the list goes on with the v1 (pre-Bedrock) withdrawals
+  (`Explorer.Chain.Optimism.LegacyBridgeTransfer`, `is_legacy: true`) once their backfill is validated, unless the
+  address filter is still the L2 transaction sender. Their version 0 nonces sort below every v2 nonce. A v1 withdrawal
+  goes by the identity the migration gave it (`hash`, `message_hash`) unless the legacy L1 messenger relayed it in the
+  v1 era: that relay is then its finalization. It carries no `MessagePassed` fields, so it cannot be claimed here.
   """
   @spec list :: [__MODULE__.t()]
   def list(options \\ []) do
@@ -126,18 +132,78 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
               transfer_type: w.transfer_type,
               msg_log_sender_address_hash: log.third_topic,
               msg_log_target_address_hash: log.fourth_topic,
-              msg_log_data: log.data
+              msg_log_data: log.data,
+              is_legacy: false
             }
           )
 
         repo = select_repo(options)
 
-        base_query
-        |> filter_by_initiator(address_filter)
-        |> page_optimism_withdrawals(paging_options)
-        |> limit(^paging_options.page_size)
-        |> repo.all(timeout: :infinity)
+        withdrawals =
+          base_query
+          |> filter_by_initiator(address_filter)
+          |> page_optimism_withdrawals(paging_options)
+          |> limit(^paging_options.page_size)
+          |> repo.all(timeout: :infinity)
+
+        # v1 withdrawals fill only what the v2 ones leave of the page: their version 0 nonces are below every v2 nonce
+        legacy_withdrawals =
+          case paging_options.page_size - length(withdrawals) do
+            0 -> []
+            room -> legacy_withdrawals(address_filter, %{paging_options | page_size: room}, options)
+          end
+
+        (withdrawals ++ legacy_withdrawals)
+        |> Enum.sort_by(& &1.msg_nonce, {:desc, Decimal})
+        |> Enum.take(paging_options.page_size)
         |> with_relays(repo)
+    end
+  end
+
+  # The v1 withdrawals after the page key, at most a page of them, in the shape of the v2 ones. The page is cut after
+  # merging them with the v2 ones.
+  defp legacy_withdrawals({:initiator, _address_hash}, _paging_options, _options), do: []
+
+  defp legacy_withdrawals(address_filter, %PagingOptions{key: key, page_size: page_size}, options) do
+    if LegacyBridgeTransfer.served?(options) do
+      address_hash =
+        case address_filter do
+          {:transfer, address_hash} -> address_hash
+          nil -> nil
+        end
+
+      nonce =
+        case key do
+          {nonce} -> nonce
+          nil -> nil
+        end
+
+      from(t in subquery(LegacyBridgeTransfer.withdrawals_page_query(address_hash, nonce, page_size)),
+        left_join: l2_transaction in Transaction,
+        on: l2_transaction.hash == t.transaction_hash,
+        left_join: we in WithdrawalEvent,
+        on: we.withdrawal_hash == t.migrated_withdrawal_hash and we.l1_event_type == :WithdrawalFinalized,
+        order_by: [desc: t.nonce],
+        select: %{
+          msg_nonce: t.nonce,
+          hash: t.migrated_withdrawal_hash,
+          l2_block_number: t.block_number,
+          l2_timestamp: t.timestamp,
+          l2_transaction_hash: t.transaction_hash,
+          l1_transaction_hash: we.l1_transaction_hash,
+          from: l2_transaction.from_address_hash,
+          message_hash: t.migrated_message_hash,
+          legacy_message_hash: t.message_hash,
+          transfer_type: t.transfer_type,
+          msg_log_sender_address_hash: nil,
+          msg_log_target_address_hash: nil,
+          msg_log_data: nil,
+          is_legacy: true
+        }
+      )
+      |> select_repo(options).all(timeout: :infinity)
+    else
+      []
     end
   end
 
@@ -172,7 +238,7 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
   end
 
   @doc """
-    Returns total number of displayed withdrawals.
+    Returns total number of displayed withdrawals, the v1 ones `list/1` serves included.
 
     ## Parameters
     - `options`: A keyword list of options:
@@ -185,12 +251,23 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
   """
   @spec count(list()) :: non_neg_integer()
   def count(options \\ []) do
-    options
-    |> Keyword.get(:address_hash)
-    |> address_filter()
-    |> count_query()
-    |> select_repo(options).aggregate(:count)
+    address_filter = options |> Keyword.get(:address_hash) |> address_filter()
+
+    v2_count =
+      address_filter
+      |> count_query()
+      |> select_repo(options).aggregate(:count, timeout: :infinity)
+
+    v2_count + legacy_count(address_filter, options)
   end
+
+  defp legacy_count({:initiator, _address_hash}, _options), do: 0
+  defp legacy_count(nil, options), do: LegacyBridgeTransfer.count(:withdrawal, nil, options)
+
+  defp legacy_count({:transfer, address_hash}, options),
+    do: LegacyBridgeTransfer.count(:withdrawal, address_hash, options)
+
+  defp count_query(nil), do: __MODULE__
 
   # Once the transfers are backfilled, an address's withdrawals are counted from the two transfer address indexes alone
   defp count_query({:transfer, address_hash}) do
@@ -654,29 +731,48 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
   # withdrawals were read from: `message_hash` (nil when the message was not sent through the L2CrossDomainMessenger),
   # `relay_status` (`:relayed`, `:failed`, or nil when no relay is indexed) and `relay_transaction_hash` (the
   # delivering L1 transaction, a replay if the first relay failed).
+  #
+  # A v1 withdrawal that the legacy L1 messenger relayed under its v0 hash was delivered then, and that relay was its
+  # finalization. Otherwise its relay is the v2 messenger's, under its migrated message hash; a v1-era failure does not
+  # count, as the v2 messenger keeps no record of it (`Explorer.Chain.Optimism.BridgeHistory` reads them the same way).
   @spec with_relays([map()], module()) :: [map()]
   defp with_relays(withdrawals, repo) do
     messenger = MessageRelay.l2_cross_domain_messenger()
     mantle_mode = mantle_mode?()
     message_hashes = Enum.map(withdrawals, &message_hash(&1, messenger, mantle_mode))
+    legacy_message_hashes = for %{is_legacy: true, legacy_message_hash: hash} <- withdrawals, do: hash
 
     summaries =
-      message_hashes
+      (message_hashes ++ legacy_message_hashes)
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
       |> MessageRelay.summaries(:l1, repo: repo)
 
     withdrawals
     |> Enum.zip(message_hashes)
-    |> Enum.map(fn {withdrawal, message_hash} ->
-      summary = Map.get(summaries, message_hash, %{})
+    |> Enum.map(fn
+      {%{is_legacy: true, legacy_message_hash: legacy_message_hash} = withdrawal, message_hash} ->
+        withdrawal = Map.delete(withdrawal, :legacy_message_hash)
 
-      Map.merge(withdrawal, %{
-        message_hash: message_hash,
-        relay_status: summary[:status],
-        relay_transaction_hash: summary[:transaction_hash]
-      })
+        case Map.get(summaries, legacy_message_hash) do
+          %{status: :relayed, transaction_hash: transaction_hash} = relay ->
+            put_relay(%{withdrawal | l1_transaction_hash: transaction_hash}, message_hash, relay)
+
+          _ ->
+            put_relay(withdrawal, message_hash, Map.get(summaries, message_hash, %{}))
+        end
+
+      {withdrawal, message_hash} ->
+        put_relay(withdrawal, message_hash, Map.get(summaries, message_hash, %{}))
     end)
+  end
+
+  defp put_relay(withdrawal, message_hash, summary) do
+    Map.merge(withdrawal, %{
+      message_hash: message_hash,
+      relay_status: summary[:status],
+      relay_transaction_hash: summary[:transaction_hash]
+    })
   end
 
   # The stored hash once the bridge transfer is decoded. Until then the hash of the `MessagePassed` log, which the block

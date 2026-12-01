@@ -1090,6 +1090,12 @@ defmodule BlockScoutWeb.Chain do
     %{"number" => number}
   end
 
+  # clause for Mantle v1 deposits of the Optimism Deposits list: the v0 message hash takes the place of the L2
+  # transaction hash, which a v1 deposit lacks until it is relayed (`Explorer.Chain.Optimism.Deposit.list/1`)
+  defp paging_params(%{l1_block_number: l1_block_number, is_legacy: true, message_hash: message_hash}) do
+    %{l1_block_number: l1_block_number, transaction_hash: message_hash}
+  end
+
   # clause for Optimism Deposits
   defp paging_params(%{l1_block_number: l1_block_number, l2_transaction_hash: l2_transaction_hash}) do
     %{l1_block_number: l1_block_number, transaction_hash: l2_transaction_hash}

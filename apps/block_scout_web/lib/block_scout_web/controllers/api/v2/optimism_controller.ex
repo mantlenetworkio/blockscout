@@ -12,6 +12,7 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
       split_list_by_page: 1
     ]
 
+  import Ecto.Query, only: [from: 2]
   import Explorer.Helper, only: [hash_to_binary: 1]
 
   alias BlockScoutWeb.API.V2.{ApiView, OptimismView}
@@ -139,7 +140,7 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
 
   operation :batches_count,
     summary: "Number of batches in the list.",
-    description: "Retrieves a size of the batch list.",
+    description: "Retrieves the number of batches in the list (the ones ready for display).",
     parameters: base_params(),
     responses: [
       ok: {"Number of items in the batch list.", "application/json", %Schema{type: :integer, nullable: false}},
@@ -151,7 +152,7 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
   """
   @spec batches_count(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def batches_count(conn, _params) do
-    items_count(conn, FrameSequence)
+    items_count(conn, from(fs in FrameSequence, where: fs.view_ready == true))
   end
 
   operation :batch_by_celestia_blob,
@@ -484,7 +485,8 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     recent_deposits =
       Deposit.list(
         paging_options: %PagingOptions{page_size: 6},
-        api?: true
+        api?: true,
+        legacy?: false
       )
 
     conn
@@ -939,11 +941,7 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
   @spec withdrawals_count(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def withdrawals_count(conn, params) do
     with {:ok, address_hash} <- parse_optional_address_hash(params[:address_hash]) do
-      count =
-        case address_hash do
-          nil -> Chain.get_table_rows_total_count(Withdrawal, api?: true)
-          _ -> Withdrawal.count(api?: true, address_hash: address_hash)
-        end
+      count = Withdrawal.count(api?: true, address_hash: address_hash)
 
       conn
       |> put_status(200)
@@ -1382,8 +1380,9 @@ defmodule BlockScoutWeb.API.V2.OptimismController do
     end
   end
 
-  defp items_count(conn, module) do
-    count = Chain.get_table_rows_total_count(module, api?: true)
+  # An exact count: these tables stay small enough, and the estimate from the planner statistics strays by thousands
+  defp items_count(conn, queryable) do
+    count = Chain.select_repo(api?: true).aggregate(queryable, :count, timeout: :infinity)
 
     conn
     |> put_status(200)
