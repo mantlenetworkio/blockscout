@@ -241,6 +241,9 @@ defmodule Explorer.Chain.Optimism.DepositTest do
 
           assert count_plan =~ index
         end
+
+        # each side is counted from its own index, not through a BitmapOr that reads a table page per deposit
+        refute count_plan =~ "BitmapOr"
       end
 
       defp all_pages(address, key) do

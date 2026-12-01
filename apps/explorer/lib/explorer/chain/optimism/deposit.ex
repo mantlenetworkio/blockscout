@@ -218,7 +218,7 @@ defmodule Explorer.Chain.Optimism.Deposit do
     v2_count =
       address_filter
       |> count_query()
-      |> select_repo(options).aggregate(:count)
+      |> select_repo(options).one()
 
     v2_count + legacy_count(address_filter, options)
   end
@@ -231,13 +231,18 @@ defmodule Explorer.Chain.Optimism.Deposit do
   # The count reads `op_deposits` alone. Probing `transactions` for each deposit, to leave out the ones `list/1` does
   # not show, took 7.8 s for 1,030 deposits with a cold cache. An address's deposits are counted from the two transfer
   # address indexes once the transfers are backfilled, and from the origin index until then.
+  #
+  # Each side is counted from its index alone, which holds the deposit's L2 transaction hash, and UNION drops the second
+  # copy of a deposit to oneself. A count of `from = a OR to = a` reads a table page for each deposit of the address.
   defp count_query({:transfer, address_hash}) do
-    from(d in __MODULE__,
-      where: d.transfer_from_address_hash == ^address_hash or d.transfer_to_address_hash == ^address_hash
-    )
+    [sent, received] =
+      for column <- [:transfer_from_address_hash, :transfer_to_address_hash],
+          do: from(d in __MODULE__, where: field(d, ^column) == ^address_hash, select: %{hash: d.l2_transaction_hash})
+
+    from(d in subquery(union(sent, ^received)), select: count())
   end
 
-  defp count_query(address_filter), do: filter_by_origin(__MODULE__, address_filter)
+  defp count_query(address_filter), do: from(d in filter_by_origin(__MODULE__, address_filter), select: count())
 
   # An address matches the deposits it sent or received through the bridge once their transfers are backfilled, and the
   # deposits it originated on L1 until then. Read once per call, so that a call never mixes the two.

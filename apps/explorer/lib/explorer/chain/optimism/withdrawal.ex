@@ -256,7 +256,7 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
     v2_count =
       address_filter
       |> count_query()
-      |> select_repo(options).aggregate(:count, timeout: :infinity)
+      |> select_repo(options).one()
 
     v2_count + legacy_count(address_filter, options)
   end
@@ -267,13 +267,17 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
   defp legacy_count({:transfer, address_hash}, options),
     do: LegacyBridgeTransfer.count(:withdrawal, address_hash, options)
 
-  defp count_query(nil), do: __MODULE__
+  defp count_query(nil), do: from(w in __MODULE__, select: count())
 
-  # Once the transfers are backfilled, an address's withdrawals are counted from the two transfer address indexes alone
+  # Once the transfers are backfilled, an address's withdrawals are counted from the two transfer address indexes alone.
+  # Each side is counted from its index alone, which holds the nonce, and UNION drops the second copy of a withdrawal to
+  # oneself. A count of `from = a OR to = a` reads a table page for each withdrawal of the address.
   defp count_query({:transfer, address_hash}) do
-    from(w in __MODULE__,
-      where: w.transfer_from_address_hash == ^address_hash or w.transfer_to_address_hash == ^address_hash
-    )
+    [sent, received] =
+      for column <- [:transfer_from_address_hash, :transfer_to_address_hash],
+          do: from(w in __MODULE__, where: field(w, ^column) == ^address_hash, select: %{nonce: w.msg_nonce})
+
+    from(w in subquery(union(sent, ^received)), select: count())
   end
 
   defp count_query(address_filter) do
@@ -281,7 +285,8 @@ defmodule Explorer.Chain.Optimism.Withdrawal do
       as: :withdrawal,
       left_join: l2_transaction in Transaction,
       as: :l2_transaction,
-      on: w.l2_transaction_hash == l2_transaction.hash
+      on: w.l2_transaction_hash == l2_transaction.hash,
+      select: count()
     )
     |> filter_by_initiator(address_filter)
   end

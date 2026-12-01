@@ -164,6 +164,8 @@ defmodule Explorer.Chain.Optimism.LegacyListsTest do
 
         assert address_count_plan =~ "mantle_legacy_bridge_deposits_from_index"
         assert address_count_plan =~ "mantle_legacy_bridge_deposits_to_index"
+        # each side is counted from its own index, not through a BitmapOr that reads a table page per deposit
+        refute address_count_plan =~ "BitmapOr"
       end
     end
 
@@ -315,6 +317,7 @@ defmodule Explorer.Chain.Optimism.LegacyListsTest do
 
         assert address_count_plan =~ "mantle_legacy_bridge_withdrawals_from_index"
         assert address_count_plan =~ "mantle_legacy_bridge_withdrawals_to_index"
+        refute address_count_plan =~ "BitmapOr"
       end
     end
 

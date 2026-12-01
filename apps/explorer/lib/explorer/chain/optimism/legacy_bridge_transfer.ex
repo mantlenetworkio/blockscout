@@ -181,7 +181,7 @@ defmodule Explorer.Chain.Optimism.LegacyBridgeTransfer do
   defp served_count(:withdrawal, nil, repo) do
     from(t in __MODULE__, select: {min(t.nonce), max(t.nonce)})
     |> where_direction(:withdrawal)
-    |> repo.one(timeout: :infinity)
+    |> repo.one()
     |> case do
       {nil, nil} -> 0
       {min, max} -> max |> Decimal.sub(min) |> Decimal.to_integer() |> Kernel.+(1)
@@ -189,22 +189,37 @@ defmodule Explorer.Chain.Optimism.LegacyBridgeTransfer do
   end
 
   # Deposit nonces may skip (the L1 queue also took direct enqueues), so the deposits are counted
-  defp served_count(direction, address_hash, repo) do
+  defp served_count(:deposit, nil, repo) do
     __MODULE__
-    |> where_direction(direction)
-    |> where_address(address_hash && {:any, address_hash})
-    |> repo.aggregate(:count, timeout: :infinity)
+    |> where_direction(:deposit)
+    |> repo.aggregate(:count)
   end
+
+  # The messages an address sent or received. Each side is counted from its own index alone, which holds what tells the
+  # messages apart, and UNION drops the second copy of a message to oneself. A count of `from = a OR to = a` reads a
+  # table page for each message of the address: tens of thousands for a heavy mainnet address, seconds on a cold cache.
+  defp served_count(direction, address_hash, repo) do
+    [sent, received] =
+      for column <- [:transfer_from_address_hash, :transfer_to_address_hash] do
+        __MODULE__
+        |> where_direction(direction)
+        |> where_address({column, address_hash})
+        |> select_key(direction)
+      end
+
+    repo.one(from(t in subquery(union(sent, ^received)), select: count()))
+  end
+
+  defp select_key(query, :deposit),
+    do: select(query, [t], %{block_number: t.block_number, message_hash: t.message_hash})
+
+  defp select_key(query, :withdrawal), do: select(query, [t], %{nonce: t.nonce})
 
   # A literal, so that the partial indexes of the direction serve any plan, generic ones included
   defp where_direction(query, :deposit), do: where(query, [t], fragment("? = 'deposit'", t.direction))
   defp where_direction(query, :withdrawal), do: where(query, [t], fragment("? = 'withdrawal'", t.direction))
 
   defp where_address(query, nil), do: query
-
-  defp where_address(query, {:any, address_hash}),
-    do: where(query, [t], t.transfer_from_address_hash == ^address_hash or t.transfer_to_address_hash == ^address_hash)
-
   defp where_address(query, {column, address_hash}), do: where(query, [t], field(t, ^column) == ^address_hash)
 
   @doc """

@@ -225,6 +225,9 @@ defmodule Explorer.Chain.Optimism.WithdrawalTest do
           assert list_plan =~ ~r/#{index}[^\n]*\n\s*Index Cond: [^\n]*msg_nonce < /
           assert count_plan =~ index
         end
+
+        # each side is counted from its own index, not through a BitmapOr that reads a table page per withdrawal
+        refute count_plan =~ "BitmapOr"
       end
 
       test "an address page reads the MessagePassed log of each withdrawal through the withdrawal's transaction" do
