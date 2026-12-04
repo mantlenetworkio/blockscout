@@ -680,6 +680,152 @@ defmodule Explorer.Token.MetadataRetrieverTest do
       {:ok, bypass: bypass}
     end
 
+    test "returns {:error, \"metadata too large\"} when an inline data uri exceeds the configured size" do
+      json = "data:application/json,{\"name\":\"" <> String.duplicate("a", 100) <> "\"}"
+
+      with_max_metadata_size(64, fn ->
+        assert {:error, "metadata too large"} == MetadataRetriever.fetch_json({:ok, [json]})
+      end)
+    end
+
+    test "returns {:error, \"metadata too large\"} when an inline base64 data uri exceeds the configured size" do
+      json = Base.encode64("{\"name\":\"" <> String.duplicate("a", 100) <> "\"}")
+
+      with_max_metadata_size(64, fn ->
+        assert {:error, "metadata too large"} ==
+                 MetadataRetriever.fetch_json({:ok, ["data:application/json;base64," <> json]})
+      end)
+    end
+
+    test "returns {:error, \"metadata too large\"} when bare JSON returned by tokenURI exceeds the configured size" do
+      json = "{\"name\":\"" <> String.duplicate("a", 100) <> "\"}"
+
+      with_max_metadata_size(64, fn ->
+        assert {:error, "metadata too large"} == MetadataRetriever.fetch_json({:ok, [json]})
+      end)
+    end
+
+    test "decodes an inline data uri that fits within the configured size" do
+      json = "data:application/json,{\"name\":\"small\"}"
+
+      with_max_metadata_size(byte_size(json), fn ->
+        assert {:ok, %{metadata: %{"name" => "small"}}} == MetadataRetriever.fetch_json({:ok, [json]})
+      end)
+    end
+
+    test "returns {:error, \"metadata too large\"} when {id} substitution expands the payload past the configured size" do
+      # 5 placeholders of 4 bytes each become 5 * 64 bytes once substituted.
+      json = "{\"name\":\"" <> String.duplicate("{id}", 5) <> "\"}"
+      data_uri = "data:application/json," <> json
+      hex_token_id = String.duplicate("a", 64)
+
+      with_max_metadata_size(byte_size(data_uri) + 100, fn ->
+        assert {:error, "metadata too large"} == MetadataRetriever.fetch_json({:ok, [data_uri]}, nil, hex_token_id)
+      end)
+    end
+
+    test "rejects a payload whose {id} substitution would exceed the configured size without building it" do
+      # 1,000 placeholders would grow by 60 bytes each, far past the limit.
+      json = "{\"name\":\"" <> String.duplicate("{id}", 1_000) <> "\"}"
+      data_uri = "data:application/json," <> json
+      hex_token_id = String.duplicate("a", 64)
+
+      with_max_metadata_size(byte_size(data_uri) + 59, fn ->
+        assert {:error, "metadata too large"} == MetadataRetriever.fetch_json({:ok, [data_uri]}, nil, hex_token_id)
+      end)
+
+      # The exact substituted size is still accepted.
+      with_max_metadata_size(byte_size(json) + 1_000 * 60, fn ->
+        assert {:ok, %{metadata: %{"name" => name}}} =
+                 MetadataRetriever.fetch_json({:ok, [data_uri]}, nil, hex_token_id)
+
+        assert name == String.duplicate(hex_token_id, 1_000)
+      end)
+    end
+
+    test "rejects an inline data uri that wraps another data uri" do
+      # Unwrapped one 22-byte prefix at a time, each level decoding the rest again.
+      nested = String.duplicate("data:application/json,", 20_000) <> "{\"name\":\"x\"}"
+
+      {elapsed_us, result} = :timer.tc(fn -> MetadataRetriever.fetch_json({:ok, [nested]}) end)
+
+      assert result == {:error, "invalid data:application/json,"}
+      assert elapsed_us < 1_000_000
+
+      assert {:error, "invalid data:application/json,"} ==
+               MetadataRetriever.fetch_json({:ok, ["data:application/json,data:application/json;base64,e30="]})
+    end
+
+    test "rejects a token uri whose {id} substitution would exceed the configured size without requesting it" do
+      uri = "http://localhost:1/" <> String.duplicate("{id}", 1_000)
+      hex_token_id = String.duplicate("a", 64)
+
+      with_max_metadata_size(byte_size(uri) + 1_000, fn ->
+        assert {:error, "metadata too large"} == MetadataRetriever.fetch_json({:ok, [uri]}, nil, hex_token_id)
+      end)
+    end
+
+    test "substitutes {id} when the expanded payload stays within the configured size" do
+      json = "{\"name\":\"{id}\"}"
+      data_uri = "data:application/json," <> json
+      hex_token_id = String.duplicate("a", 64)
+
+      with_max_metadata_size(byte_size(json) + 60, fn ->
+        assert {:ok, %{metadata: %{"name" => hex_token_id}}} ==
+                 MetadataRetriever.fetch_json({:ok, [data_uri]}, nil, hex_token_id)
+      end)
+    end
+
+    test "returns {:error, \"metadata too large\"} when the fetched body exceeds the configured size", %{
+      bypass: bypass
+    } do
+      path = "/api/card/large"
+      url = "http://localhost:#{bypass.port}#{path}"
+      body = "{\"name\":\"" <> String.duplicate("a", 4_096) <> "\"}"
+
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      Bypass.expect(bypass, "GET", path, fn conn ->
+        Conn.resp(conn, 200, body)
+      end)
+
+      with_max_metadata_size(1_024, fn ->
+        assert {:error, "metadata too large"} == MetadataRetriever.fetch_json({:ok, [url]})
+      end)
+    end
+
+    test "stores a fetched body whose size does not exceed the configured size", %{bypass: bypass} do
+      path = "/api/card/fits"
+      url = "http://localhost:#{bypass.port}#{path}"
+      body = "{\"name\":\"fits\"}"
+
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      Bypass.expect(bypass, "GET", path, fn conn ->
+        Conn.resp(conn, 200, body)
+      end)
+
+      with_max_metadata_size(byte_size(body), fn ->
+        assert {:ok_store_uri, %{metadata: %{"name" => "fits"}}, url} == MetadataRetriever.fetch_json({:ok, [url]})
+      end)
+    end
+
+    # `Utils.HttpClient.SafeFetch` connects to the validated IP literal and passes the original
+    # host as `:hostname`, which Mint uses for the Host header, SNI and certificate verification.
+    test "a pinned request sent through Mint names the original host", %{bypass: bypass} do
+      Application.put_env(:tesla, :adapter, Tesla.Adapter.Mint)
+
+      Bypass.expect_once(bypass, "GET", "/meta", fn conn -> Conn.resp(conn, 200, conn.host) end)
+
+      assert {:ok, %{status_code: 200, body: "pinned.example"}} =
+               Explorer.HttpClient.get(
+                 "http://127.0.0.1:#{bypass.port}/meta",
+                 [{"Host", "pinned.example:#{bypass.port}"}],
+                 hostname: "pinned.example",
+                 timeout: 1_000
+               )
+    end
+
     test "returns {:error, @no_uri_error} when empty uri is passed" do
       error = {:error, "no uri"}
       token_id = "TOKEN_ID"
@@ -1313,6 +1459,22 @@ defmodule Explorer.Token.MetadataRetrieverTest do
       # We assert that it returns the error immediately without any HTTP mock being called.
       # If it tried to make a request, it would fail because no expectation is set for this URL.
       assert MetadataRetriever.fetch_json({:ok, [invalid_path]}) == {:error, "invalid ipfs path"}
+    end
+  end
+
+  defp with_max_metadata_size(size, fun) do
+    initial = Application.get_env(:indexer, Indexer.Fetcher.TokenInstance.Helper) || []
+
+    Application.put_env(
+      :indexer,
+      Indexer.Fetcher.TokenInstance.Helper,
+      Keyword.merge(initial, max_metadata_size: size)
+    )
+
+    try do
+      fun.()
+    after
+      Application.put_env(:indexer, Indexer.Fetcher.TokenInstance.Helper, initial)
     end
   end
 end

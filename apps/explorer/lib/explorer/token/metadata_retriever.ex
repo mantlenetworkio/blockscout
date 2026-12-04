@@ -21,7 +21,11 @@ defmodule Explorer.Token.MetadataRetriever do
   @vm_execution_error "VM execution error"
   @invalid_base64_data "invalid data:application/json;base64"
   @invalid_ipfs_path "invalid ipfs path"
+  @metadata_too_large "metadata too large"
   @default_headers [{"User-Agent", "blockscout-11.3.3"}]
+
+  # Fallback for `INDEXER_TOKEN_INSTANCE_METADATA_MAX_SIZE` when the config key is absent (10 MiB).
+  @default_max_metadata_size 10_485_760
 
   # https://eips.ethereum.org/EIPS/eip-1155#metadata
   @erc1155_token_id_placeholder "{id}"
@@ -668,23 +672,30 @@ defmodule Explorer.Token.MetadataRetriever do
   end
 
   defp fetch_json_from_uri(
-         {:ok, [type = "data:application/json;utf8," <> json]},
+         {:ok, ["data:application/json;utf8," <> json]},
          ipfs_params,
          token_id,
          hex_token_id,
          from_base_uri?
        ) do
-    fetch_json_from_json_string(json, ipfs_params, token_id, hex_token_id, from_base_uri?, type)
+    fetch_json_from_json_string(
+      json,
+      ipfs_params,
+      token_id,
+      hex_token_id,
+      from_base_uri?,
+      "data:application/json;utf8,"
+    )
   end
 
   defp fetch_json_from_uri(
-         {:ok, [type = "data:application/json," <> json]},
+         {:ok, ["data:application/json," <> json]},
          ipfs_params,
          token_id,
          hex_token_id,
          from_base_uri?
        ) do
-    fetch_json_from_json_string(json, ipfs_params, token_id, hex_token_id, from_base_uri?, type)
+    fetch_json_from_json_string(json, ipfs_params, token_id, hex_token_id, from_base_uri?, "data:application/json,")
   end
 
   defp fetch_json_from_uri(
@@ -694,12 +705,12 @@ defmodule Explorer.Token.MetadataRetriever do
          hex_token_id,
          from_base_uri?
        ) do
-    case Base.decode64(base64_encoded_json) do
-      {:ok, base64_decoded} ->
-        fetch_json_from_uri({:ok, [base64_decoded]}, ipfs_params, token_id, hex_token_id, from_base_uri?)
-
-      _ ->
-        {:error, @invalid_base64_data}
+    with :ok <- check_payload_size(base64_encoded_json),
+         {:ok, base64_decoded} <- Base.decode64(base64_encoded_json) do
+      fetch_json_from_uri({:ok, [base64_decoded]}, ipfs_params, token_id, hex_token_id, from_base_uri?)
+    else
+      {:error, @metadata_too_large} = error -> error
+      _ -> {:error, @invalid_base64_data}
     end
   rescue
     e ->
@@ -758,13 +769,7 @@ defmodule Explorer.Token.MetadataRetriever do
         fetch_metadata_inner(token_uri_string, ipfs_params, token_id, hex_token_id, from_base_uri?)
 
       %URI{path: path} ->
-        if is_binary(path) and valid_ipfs_path?(public_ipfs_link(path)) do
-          fetch_from_ipfs(path, hex_token_id)
-        else
-          json = ExplorerHelper.decode_json(token_uri_string, true)
-
-          check_type(json, hex_token_id)
-        end
+        fetch_from_bare_path(path, token_uri_string, hex_token_id)
     end
   rescue
     e ->
@@ -776,10 +781,31 @@ defmodule Explorer.Token.MetadataRetriever do
       {:error, "invalid token_uri_string"}
   end
 
-  defp fetch_json_from_json_string(json, ipfs_params, token_id, hex_token_id, from_base_uri?, type) do
-    decoded_json = URI.decode(json)
+  # A bare path is either an IPFS CID/path or raw JSON returned directly by `tokenURI`.
+  defp fetch_from_bare_path(path, token_uri_string, hex_token_id) do
+    if is_binary(path) and valid_ipfs_path?(public_ipfs_link(path)) do
+      fetch_from_ipfs(path, hex_token_id)
+    else
+      with :ok <- check_payload_size(token_uri_string) do
+        json = ExplorerHelper.decode_json(token_uri_string, true)
 
-    fetch_json_from_uri({:ok, [decoded_json]}, ipfs_params, token_id, hex_token_id, from_base_uri?)
+        check_type(json, hex_token_id)
+      end
+    end
+  end
+
+  defp fetch_json_from_json_string(json, ipfs_params, token_id, hex_token_id, from_base_uri?, type) do
+    with :ok <- check_payload_size(json) do
+      decoded_json = URI.decode(json)
+
+      # A payload that is a data URI again would be unwrapped a prefix at a time while the rest of
+      # it is decoded on every level, which is quadratic in its length.
+      if String.starts_with?(decoded_json, "data:") do
+        {:error, "invalid #{type}"}
+      else
+        fetch_json_from_uri({:ok, [decoded_json]}, ipfs_params, token_id, hex_token_id, from_base_uri?)
+      end
+    end
   rescue
     e ->
       Logger.warning(["Unknown metadata format #{inspect(json)}.", Exception.format(:error, e, __STACKTRACE__)],
@@ -808,8 +834,10 @@ defmodule Explorer.Token.MetadataRetriever do
   defp fetch_metadata_inner(uri, ipfs_params, token_id, hex_token_id, from_base_uri? \\ false)
 
   defp fetch_metadata_inner(uri, ipfs_params, token_id, hex_token_id, from_base_uri?) do
-    prepared_uri = substitute_token_id_to_token_uri(uri, token_id, hex_token_id, from_base_uri?)
-    fetch_metadata_from_uri(prepared_uri, ipfs_params, hex_token_id)
+    with :ok <- check_token_uri_substitution_size(uri, hex_token_id, from_base_uri?) do
+      prepared_uri = substitute_token_id_to_token_uri(uri, token_id, hex_token_id, from_base_uri?)
+      fetch_metadata_from_uri(prepared_uri, ipfs_params, hex_token_id)
+    end
   rescue
     e ->
       Logger.warning(
@@ -848,6 +876,7 @@ defmodule Explorer.Token.MetadataRetriever do
     fetch_metadata_from_uri_request(uri, hex_token_id, ipfs_params)
   end
 
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp fetch_metadata_from_uri_request(uri, hex_token_id, ipfs_params) do
     headers = if ipfs?(ipfs_params), do: ipfs_headers(), else: @default_headers
 
@@ -856,7 +885,12 @@ defmodule Explorer.Token.MetadataRetriever do
            headers,
            [
              validate_host?: regular_url?(ipfs_params),
-             transport_opts: [recv_timeout: 30_000, pool: :token_instance_fetcher]
+             transport_opts: [
+               timeout: 30_000,
+               recv_timeout: 30_000,
+               pool: :token_instance_fetcher,
+               max_body_length: max_metadata_size()
+             ]
            ],
            fn request_uri, request_headers, request_opts ->
              HttpClient.get(request_uri, request_headers, request_opts)
@@ -894,6 +928,14 @@ defmodule Explorer.Token.MetadataRetriever do
         end
 
         {:error, reason |> to_string() |> truncate_error()}
+
+      # Tesla/Mint returns the bare atom; the second clause covers a client that wraps it in an
+      # error struct (hackney 1.x itself truncates the body at `max_body_length` instead).
+      {:error, :body_too_large} ->
+        metadata_too_large_error(uri)
+
+      {:error, %{reason: :body_too_large}} ->
+        metadata_too_large_error(uri)
 
       {:error, reason} ->
         Logger.warning(
@@ -972,20 +1014,23 @@ defmodule Explorer.Token.MetadataRetriever do
     {:ok, %{metadata: json}}
   end
 
+  # Every `{id}` (4 bytes) becomes a 64-char hex token id, so a payload that fit before
+  # substitution can grow up to 16x here. Its substituted size is checked before the substituted
+  # copy is built, so an oversized one is never allocated.
   defp check_type(json, hex_token_id) when is_map(json) do
-    metadata =
-      case json
-           |> Jason.encode!()
-           |> String.replace(@erc1155_token_id_placeholder, hex_token_id)
-           |> Jason.decode() do
-        {:ok, map} ->
-          map
+    encoded_json = Jason.encode!(json)
 
-        _ ->
-          json
-      end
+    with :ok <- check_substituted_payload_size(encoded_json, hex_token_id) do
+      substituted_json = String.replace(encoded_json, @erc1155_token_id_placeholder, hex_token_id)
 
-    {:ok, %{metadata: metadata}}
+      metadata =
+        case Jason.decode(substituted_json) do
+          {:ok, map} -> map
+          _ -> json
+        end
+
+      {:ok, %{metadata: metadata}}
+    end
   end
 
   defp check_type(_, _) do
@@ -1028,6 +1073,62 @@ defmodule Explorer.Token.MetadataRetriever do
     else
       {:error, @invalid_ipfs_path}
     end
+  end
+
+  # Inline payloads (`data:application/json...` and bare JSON returned by `tokenURI`) are decoded in
+  # place, so they are bounded before any decoding; base64 payloads are measured in encoded form.
+  # Every payload, inline or fetched, is measured once more for its size after `{id}` substitution
+  # in `check_type/2`.
+  defp check_payload_size(payload) do
+    if byte_size(payload) > max_metadata_size() do
+      {:error, @metadata_too_large}
+    else
+      :ok
+    end
+  end
+
+  # `{id}` placeholders in the token URI itself are substituted too (see
+  # `substitute_token_id_to_token_uri/4`), with the same growth.
+  defp check_token_uri_substitution_size(_uri, hex_token_id, from_base_uri?)
+       when from_base_uri? == true or hex_token_id in [nil, ""],
+       do: :ok
+
+  defp check_token_uri_substitution_size(uri, hex_token_id, _from_base_uri?),
+    do: check_substituted_payload_size(uri, hex_token_id)
+
+  # Counts the `{id}` placeholders of `json` only until the bytes they would add exceed what is
+  # left of the limit.
+  defp check_substituted_payload_size(json, hex_token_id) do
+    growth = byte_size(hex_token_id) - byte_size(@erc1155_token_id_placeholder)
+    check_placeholders_growth(json, 0, max_metadata_size() - byte_size(json), growth)
+  end
+
+  defp check_placeholders_growth(_json, _from, bytes_left, _growth) when bytes_left < 0,
+    do: {:error, @metadata_too_large}
+
+  defp check_placeholders_growth(json, from, bytes_left, growth) do
+    case :binary.match(json, @erc1155_token_id_placeholder, scope: {from, byte_size(json) - from}) do
+      {position, length} -> check_placeholders_growth(json, position + length, bytes_left - growth, growth)
+      :nomatch -> :ok
+    end
+  end
+
+  defp metadata_too_large_error(uri) do
+    Logger.debug(
+      ["Request to token uri: #{inspect(uri)} returned a body larger than #{max_metadata_size()} bytes."],
+      fetcher: :token_instances
+    )
+
+    {:error, @metadata_too_large}
+  end
+
+  # Upper bound in bytes for a metadata payload, whether fetched over HTTP or inlined in the
+  # token URI. Configured via `INDEXER_TOKEN_INSTANCE_METADATA_MAX_SIZE`.
+  @spec max_metadata_size() :: pos_integer()
+  defp max_metadata_size do
+    :indexer
+    |> Application.get_env(Indexer.Fetcher.TokenInstance.Helper, [])
+    |> Keyword.get(:max_metadata_size, @default_max_metadata_size)
   end
 
   @doc """

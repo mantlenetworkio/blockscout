@@ -4,7 +4,7 @@ defmodule Utils.TokenInstanceHelper do
   Auxiliary functions for NFTs
   """
 
-  alias Utils.HttpClient.SafeFetch
+  alias Utils.HttpClient.{HTTPoisonHelper, SafeFetch}
 
   @doc """
   Determines the media type of the given URL.
@@ -81,7 +81,7 @@ defmodule Utils.TokenInstanceHelper do
   # SSRF blacklist, following redirects manually since the media URL is attacker-controlled.
   defp safe_head(media_src, headers, validate_host?) do
     SafeFetch.request(media_src, headers, [validate_host?: validate_host?], fn url, request_headers, opts ->
-      HTTPoison.head(url, request_headers, opts)
+      HTTPoison.head(url, request_headers, HTTPoisonHelper.request_opts(opts))
     end)
   end
 end

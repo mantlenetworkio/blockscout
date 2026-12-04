@@ -17,6 +17,35 @@ defmodule Utils.HttpClient.HTTPoisonHelper do
     |> add_follow_redirect_option(options[:follow_redirect])
     |> add_insecure_option(options[:insecure])
     |> add_params_option(options[:params])
+    |> add_max_body_length_option(options[:max_body_length])
+    |> add_hostname_option(options[:hostname], options[:insecure])
+  end
+
+  # HTTPoison passes the limit to `:hackney.body/2`, which stops reading once it is reached and
+  # returns the body read so far, so at most about `max_body_length` bytes are buffered.
+  defp add_max_body_length_option(options, nil), do: options
+
+  defp add_max_body_length_option(options, max_body_length) do
+    Keyword.put(options, :max_body_length, max_body_length)
+  end
+
+  # Set by `Utils.HttpClient.SafeFetch` when the URL host is a validated IP literal. hackney
+  # derives SNI and the certificate hostname check from the URL host, i.e. from the IP literal,
+  # so both are set here for the original host, without the trailing dot of a fully qualified
+  # name, as hackney itself does for a hostname. They are merged over hackney's defaults (CA
+  # store, `verify_peer`, the `customize_hostname_check` match fun). Any `:ssl` option makes
+  # hackney ignore its `:insecure` flag, so an insecure request is left without them: it
+  # skips verification and sends no SNI.
+  defp add_hostname_option(options, nil, _insecure), do: options
+  defp add_hostname_option(options, _hostname, true), do: options
+
+  defp add_hostname_option(options, hostname, _insecure) do
+    host = hostname |> String.trim_trailing(".") |> String.to_charlist()
+
+    Keyword.put(options, :ssl,
+      server_name_indication: host,
+      verify_fun: {&:ssl_verify_hostname.verify_fun/3, [check_hostname: host]}
+    )
   end
 
   defp add_recv_timeout_option(options, nil), do: options
