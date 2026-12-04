@@ -16,6 +16,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterController do
   alias Explorer.Chain.CsvExport.AsyncHelper, as: AsyncCsvHelper
   alias Explorer.Chain.CsvExport.Helper, as: CsvHelper
   alias Explorer.Chain.CsvExport.Request, as: AsyncCsvExportRequest
+  alias Explorer.Helper, as: ExplorerHelper
   alias Plug.Conn
 
   require Logger
@@ -688,7 +689,7 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterController do
   defp prepare_amount(from, to), do: [from: parse_decimal(from), to: parse_decimal(to)]
 
   defp parse_decimal(string_decimal) do
-    case string_decimal && Decimal.parse(string_decimal) do
+    case string_decimal && ExplorerHelper.parse_decimal(string_decimal) do
       {decimal, ""} -> decimal
       _ -> nil
     end

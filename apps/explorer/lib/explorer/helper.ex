@@ -689,6 +689,35 @@ defmodule Explorer.Helper do
     Enum.map(params, &Map.merge(&1, %{inserted_at: now, updated_at: now}))
   end
 
+  # `Decimal.parse/1` accepts any exponent, and a value like "1e1000000" costs tens of seconds of
+  # CPU once it is encoded for a query or expanded by arithmetic (CVE-2026-32686). On-chain amounts
+  # and fiat values stay far below this bound.
+  @decimal_parse_options [max_exponent: 1_000]
+
+  @doc """
+  Parses an untrusted string into a `Decimal`.
+
+  Works like `Decimal.parse/1`, but rejects a number whose exponent exceeds 1000 in absolute
+  value, so that user input cannot make the decimal expand to a huge coefficient.
+
+  ## Parameters
+  - `string`: The string to parse.
+
+  ## Returns
+  - `{decimal, rest}` where `rest` is the unparsed remainder of the string.
+  - `:error` if the string does not start with a number or its exponent is out of bounds.
+
+  ## Examples
+
+      iex> Explorer.Helper.parse_decimal("1.5e3")
+      {Decimal.new("1.5e3"), ""}
+
+      iex> Explorer.Helper.parse_decimal("1e1000000")
+      :error
+  """
+  @spec parse_decimal(String.t()) :: {Decimal.t(), String.t()} | :error
+  def parse_decimal(string) when is_binary(string), do: Decimal.parse(string, @decimal_parse_options)
+
   @doc """
   Converts various value types to a Decimal type.
 

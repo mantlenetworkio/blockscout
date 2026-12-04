@@ -1533,6 +1533,17 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert Enum.count(response["items"]) == 6
     end
 
+    test "ignores an amount bound whose exponent is out of range", %{conn: conn} do
+      :transaction |> insert(value: 10 ** 18) |> with_block()
+
+      {elapsed_us, request} =
+        :timer.tc(fn -> get(conn, "/api/v2/advanced-filters", %{"amount_from" => "1e1000000"}) end)
+
+      assert %{"items" => [_ | _]} = json_response(request, 200)
+      # Before the bound, encoding the parsed "1e1000000" into the query took tens of seconds.
+      assert elapsed_us < 5_000_000
+    end
+
     test "filter by token contract address include", %{conn: conn} do
       token_a = insert(:token)
       token_b = insert(:token)
