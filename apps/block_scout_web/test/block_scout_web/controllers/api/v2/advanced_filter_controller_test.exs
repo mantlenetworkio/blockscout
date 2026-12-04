@@ -1544,6 +1544,144 @@ defmodule BlockScoutWeb.API.V2.AdvancedFilterControllerTest do
       assert elapsed_us < 5_000_000
     end
 
+    # %Decimal{} structs compare by coefficient first, so 0.25 (coefficient 25) sorts above 3.
+    test "keeps the lower bound of a token transfer amount range whose ends compare inversely as structs", %{
+      conn: conn
+    } do
+      token = insert(:token, type: "ERC-20", decimals: 2)
+
+      for amount <- [10, 100, 1000] do
+        transaction = :transaction |> insert() |> with_block()
+
+        insert(:token_transfer,
+          transaction: transaction,
+          block_number: transaction.block_number,
+          token_contract_address: token.contract_address,
+          token_type: "ERC-20",
+          amount: amount,
+          log_index: 0
+        )
+      end
+
+      response =
+        conn
+        |> get("/api/v2/advanced-filters", %{
+          "transaction_types" => "ERC-20",
+          "amount_from" => "0.25",
+          "amount_to" => "3"
+        })
+        |> json_response(200)
+
+      assert Enum.map(response["items"], & &1["total"]["value"]) == ["100"]
+    end
+
+    test "filters every amount of an ERC-1155 batch by both bounds", %{conn: conn} do
+      token = insert(:token, type: "ERC-1155", decimals: nil)
+      transaction = :transaction |> insert() |> with_block()
+
+      insert(:token_transfer,
+        transaction: transaction,
+        block_number: transaction.block_number,
+        token_contract_address: token.contract_address,
+        token_type: "ERC-1155",
+        token_ids: [1, 2, 3],
+        amounts: [0, 1, 5],
+        amount: nil
+      )
+
+      response =
+        conn
+        |> get("/api/v2/advanced-filters", %{
+          "transaction_types" => "ERC-1155",
+          "amount_from" => "0.5",
+          "amount_to" => "3"
+        })
+        |> json_response(200)
+
+      assert Enum.map(response["items"], &{&1["total"]["token_id"], &1["total"]["value"]}) == [{"2", "1"}]
+    end
+
+    test "filters coin transfers by an amount range exactly at the wei boundaries", %{conn: conn} do
+      for value <- [
+            499_999_999_999_999_999,
+            500_000_000_000_000_000,
+            2_990_000_000_000_000_000,
+            2_990_000_000_000_000_001
+          ] do
+        transaction = :transaction |> insert(value: value) |> with_block()
+
+        insert(:internal_transaction,
+          transaction: transaction,
+          block_number: transaction.block_number,
+          transaction_index: transaction.index,
+          index: 1,
+          value: value
+        )
+      end
+
+      response =
+        conn
+        |> get("/api/v2/advanced-filters", %{"amount_from" => "0.5", "amount_to" => "2.99"})
+        |> json_response(200)
+
+      values = response["items"] |> Enum.map(& &1["value"]) |> Enum.sort()
+
+      assert values == ["2990000000000000000", "2990000000000000000", "500000000000000000", "500000000000000000"]
+    end
+
+    test "matches an exact amount when both bounds are equal, as the bounds are inclusive", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", decimals: 2)
+
+      for {value, amount} <- [{1_000_000_000_000_000_000, 100}, {2_000_000_000_000_000_000, 200}] do
+        transaction = :transaction |> insert(value: value) |> with_block()
+
+        insert(:token_transfer,
+          transaction: transaction,
+          block_number: transaction.block_number,
+          token_contract_address: token.contract_address,
+          token_type: "ERC-20",
+          amount: amount,
+          log_index: 0
+        )
+      end
+
+      response =
+        conn
+        |> get("/api/v2/advanced-filters", %{"amount_from" => "1", "amount_to" => "1"})
+        |> json_response(200)
+
+      assert response["items"] |> Enum.map(&(&1["total"]["value"] || &1["value"])) |> Enum.sort() ==
+               ["100", "1000000000000000000"]
+    end
+
+    test "compares token transfer amounts exactly at all of the token's decimals", %{conn: conn} do
+      token = insert(:token, type: "ERC-20", decimals: 18)
+
+      for amount <- [2_990_000_000_000_000_000, 2_990_000_000_000_000_001] do
+        transaction = :transaction |> insert() |> with_block()
+
+        insert(:token_transfer,
+          transaction: transaction,
+          block_number: transaction.block_number,
+          token_contract_address: token.contract_address,
+          token_type: "ERC-20",
+          amount: amount,
+          log_index: 0
+        )
+      end
+
+      response =
+        conn
+        |> get("/api/v2/advanced-filters", %{
+          "transaction_types" => "ERC-20",
+          "amount_from" => "2.990000000000000001",
+          "amount_to" => "3"
+        })
+        |> json_response(200)
+
+      assert Enum.map(response["items"], & &1["total"]["value"]) == ["2990000000000000001"]
+    end
+
     test "filter by token contract address include", %{conn: conn} do
       token_a = insert(:token)
       token_b = insert(:token)

@@ -1622,11 +1622,14 @@ defmodule Explorer.Chain.AdvancedFilter do
     |> order_by.()
   end
 
-  @eth_decimals 1_000_000_000_000_000_000
-
+  # The amounts are in ether and `value` is in wei. The bounds are converted to wei so that the
+  # column itself is compared: Postgres can estimate how many rows match a range on the column
+  # (on `value / 10^18` it assumes very few and reads every transaction of an address before
+  # sorting), and the division rounds to 16 decimal places, so a value just outside a bound could
+  # round onto it.
   defp filter_transactions_by_amount(query, from, to) when not is_nil(from) and not is_nil(to) do
-    if Decimal.positive?(to) and Decimal.lt?(from, to) do
-      query |> where([t], t.value / @eth_decimals >= ^from and t.value / @eth_decimals <= ^to)
+    if Decimal.positive?(to) and Decimal.lte?(from, to) do
+      query |> where([t], t.value >= ^ether_to_wei(from) and t.value <= ^ether_to_wei(to))
     else
       query |> where(false)
     end
@@ -1634,7 +1637,7 @@ defmodule Explorer.Chain.AdvancedFilter do
 
   defp filter_transactions_by_amount(query, _from, to) when not is_nil(to) do
     if Decimal.positive?(to) do
-      query |> where([t], t.value / @eth_decimals <= ^to)
+      query |> where([t], t.value <= ^ether_to_wei(to))
     else
       query |> where(false)
     end
@@ -1642,13 +1645,17 @@ defmodule Explorer.Chain.AdvancedFilter do
 
   defp filter_transactions_by_amount(query, from, _to) when not is_nil(from) do
     if Decimal.positive?(from) do
-      query |> where([t], t.value / @eth_decimals >= ^from)
+      query |> where([t], t.value >= ^ether_to_wei(from))
     else
       query
     end
   end
 
   defp filter_transactions_by_amount(query, _, _), do: query
+
+  # Shifting the exponent scales exactly; `Decimal.mult/2` would round to the context precision.
+  defp ether_to_wei(%Decimal{coef: coef} = amount) when is_integer(coef), do: %Decimal{amount | exp: amount.exp + 18}
+  defp ether_to_wei(amount), do: amount
 
   defp filter_token_transfers_by_amount(query_function, from, to) do
     fn query, unnested? ->
@@ -1659,9 +1666,12 @@ defmodule Explorer.Chain.AdvancedFilter do
     end
   end
 
+  # Both bounds given (inclusive, so equal bounds match an exact amount): the body compares them
+  # numerically. A guard on `from < to` would compare the %Decimal{} structs by term order (0.25
+  # above 3) and fall through to the upper-bound-only clause.
   defp filter_token_transfers_by_amount_before_subquery(query, from, to)
-       when not is_nil(from) and not is_nil(to) and from < to do
-    if Decimal.positive?(to) and Decimal.lt?(from, to) do
+       when not is_nil(from) and not is_nil(to) do
+    if Decimal.positive?(to) and Decimal.lte?(from, to) do
       query
       |> where(
         [tt, token: token],
@@ -1703,14 +1713,16 @@ defmodule Explorer.Chain.AdvancedFilter do
 
   defp filter_token_transfers_by_amount_before_subquery(query, _, _), do: query
 
+  # Compares each unnested amount with the bounds scaled to the token's decimals, like the filter
+  # before the subquery: dividing the amount instead rounds to 16 decimal places.
   defp filter_token_transfers_by_amount_after_subquery(unnested_query, from, to)
-       when not is_nil(from) and not is_nil(to) and from < to do
-    if Decimal.positive?(to) and Decimal.lt?(from, to) do
+       when not is_nil(from) and not is_nil(to) do
+    if Decimal.positive?(to) and Decimal.lte?(from, to) do
       unnested_query
       |> where(
         [unnested_token_transfer: tt],
-        tt.amount / fragment("10 ^ COALESCE(?, 0)", tt.token_decimals) >= ^from and
-          tt.amount / fragment("10 ^ COALESCE(?, 0)", tt.token_decimals) <= ^to
+        tt.amount >= ^from * fragment("10 ^ COALESCE(?, 0)", tt.token_decimals) and
+          tt.amount <= ^to * fragment("10 ^ COALESCE(?, 0)", tt.token_decimals)
       )
     else
       unnested_query |> where(false)
@@ -1722,7 +1734,7 @@ defmodule Explorer.Chain.AdvancedFilter do
       unnested_query
       |> where(
         [unnested_token_transfer: tt],
-        tt.amount / fragment("10 ^ COALESCE(?, 0)", tt.token_decimals) <= ^to
+        tt.amount <= ^to * fragment("10 ^ COALESCE(?, 0)", tt.token_decimals)
       )
     else
       unnested_query |> where(false)
@@ -1734,7 +1746,7 @@ defmodule Explorer.Chain.AdvancedFilter do
       unnested_query
       |> where(
         [unnested_token_transfer: tt],
-        tt.amount / fragment("10 ^ COALESCE(?, 0)", tt.token_decimals) >= ^from
+        tt.amount >= ^from * fragment("10 ^ COALESCE(?, 0)", tt.token_decimals)
       )
     else
       unnested_query
