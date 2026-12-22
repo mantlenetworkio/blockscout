@@ -363,6 +363,31 @@ defmodule Indexer.Fetcher.EmptyBlocksSanitizerTest do
     assert Repo.one!(from(b in Block, select: count("*"), where: is_nil(b.is_empty))) == @head_offset
   end
 
+  test "blocks below the window are left alone", %{json_rpc_named_arguments: json_rpc_named_arguments} do
+    # a long interval, so that only the first run happens during the test
+    put_sanitizer_env(window: 2, interval: :timer.minutes(10))
+
+    # Setup: unchecked blocks with transactions, two of them in the window and one right below it
+    [block_below_window | blocks_in_window] =
+      for _ <- 1..3 do
+        block = insert(:block, is_empty: nil)
+        insert(:transaction) |> with_block(block)
+        block
+      end
+
+    populate_database_with_dummy_blocks()
+
+    EmptyBlocksSanitizer.Supervisor.Case.start_supervised!(json_rpc_named_arguments: json_rpc_named_arguments)
+
+    for block <- blocks_in_window do
+      wait_for_results(fn ->
+        Repo.one!(from(b in Block, where: b.hash == ^block.hash and b.is_empty == false))
+      end)
+    end
+
+    assert Repo.get!(Block, block_below_window.hash).is_empty == nil, "a block below the window is checked"
+  end
+
   defp put_sanitizer_env(new_opts) do
     opts = Application.get_env(:indexer, EmptyBlocksSanitizer)
     Application.put_env(:indexer, EmptyBlocksSanitizer, Keyword.merge(opts, new_opts))

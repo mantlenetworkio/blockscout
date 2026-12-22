@@ -1440,7 +1440,8 @@ config :indexer, Indexer.Fetcher.Stats.HotSmartContracts,
 config :indexer, Indexer.Fetcher.EmptyBlocksSanitizer,
   batch_size: ConfigHelper.parse_integer_env_var("INDEXER_EMPTY_BLOCKS_SANITIZER_BATCH_SIZE", 10),
   interval: ConfigHelper.parse_time_env_var("INDEXER_EMPTY_BLOCKS_SANITIZER_INTERVAL", "10s"),
-  head_offset: ConfigHelper.parse_integer_env_var("INDEXER_EMPTY_BLOCKS_SANITIZER_HEAD_OFFSET", 1000)
+  head_offset: ConfigHelper.parse_integer_env_var("INDEXER_EMPTY_BLOCKS_SANITIZER_HEAD_OFFSET", 1000),
+  window: ConfigHelper.parse_integer_env_var("INDEXER_EMPTY_BLOCKS_SANITIZER_WINDOW", 302_400, min: 1)
 
 config :indexer, Indexer.Fetcher.ScaledUiEnrichment,
   batch_size: ConfigHelper.parse_integer_env_var("INDEXER_SCALED_UI_ENRICHMENT_BATCH_SIZE", 500),

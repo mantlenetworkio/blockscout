@@ -10,6 +10,12 @@ defmodule Indexer.Fetcher.EmptyBlocksSanitizer do
   whatever share of them is empty: on a chain where every block has a transaction a search for a batch of empty
   blocks would otherwise go through all the unchecked blocks without finding any.
 
+  Only the last `window` blocks below the head offset are checked. A block loses its transactions when the indexer
+  is stopped between the commits of the block and of its transactions, which is noticed soon after the block is
+  imported. Marking the whole history of a long chain would rewrite every row of `blocks` instead.
+  A block that leaves the window unchecked is not checked later, so `interval` has to be short enough for a run to take
+  more blocks than the chain adds in between, and `window` has to be raised after a downtime longer than the window.
+
   The blocks that the node fails to return are left out of the next batches until fewer than a batch of
   unchecked blocks is left, so they don't block the check of the rest. Then the next pass requests them again.
   """
@@ -33,6 +39,8 @@ defmodule Indexer.Fetcher.EmptyBlocksSanitizer do
   @interval :timer.seconds(10)
   @batch_size 10
   @head_offset 1000
+  # a week of 2-second blocks
+  @window 302_400
   # the number of the unchecked blocks a run takes per block of the batch that is requested from the node
   @candidates_per_batch_block 100
   # the list of the failed blocks is reset when it gets longer, e.g. if the node lacks a part of the history
@@ -328,6 +336,7 @@ defmodule Indexer.Fetcher.EmptyBlocksSanitizer do
         },
         where: is_nil(block.is_empty),
         where: block.number <= ^safe_block_number,
+        where: block.number > ^(safe_block_number - window()),
         where: block.consensus == true,
         where: block.refetch_needed == false,
         where: block.hash not in ^excluded_block_hashes,
@@ -351,5 +360,9 @@ defmodule Indexer.Fetcher.EmptyBlocksSanitizer do
 
   defp head_offset do
     Application.get_env(:indexer, __MODULE__)[:head_offset] || @head_offset
+  end
+
+  defp window do
+    Application.get_env(:indexer, __MODULE__)[:window] || @window
   end
 end
