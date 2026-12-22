@@ -644,6 +644,63 @@ defmodule BlockScoutWeb.API.V2.AddressControllerTest do
     end
   end
 
+  describe "/addresses/{address_hash}/funded-by" do
+    setup do
+      Explorer.IndexedHistoryHelper.set_history_indexed()
+    end
+
+    test "get 200 on non existing address", %{conn: conn} do
+      request = get(conn, "/api/v2/addresses/#{build(:address).hash}/funded-by")
+
+      assert json_response(request, 200) == %{"funded_by" => nil}
+    end
+
+    test "get 422 on invalid address", %{conn: conn} do
+      request = get(conn, "/api/v2/addresses/0x/funded-by")
+
+      assert %{"errors" => [%{"title" => "Invalid value", "source" => %{"pointer" => "/address_hash_param"}}]} =
+               json_response(request, 422)
+    end
+
+    test "get the first transfer to an EOA, with the info of its sender", %{conn: conn} do
+      address = insert(:address)
+      funder = insert(:contract_address)
+      insert(:address_name, address: funder, name: "Bridge", primary: true)
+      funding = :transaction |> insert(from_address: funder, to_address: address, value: 7) |> with_block(status: :ok)
+
+      request = get(conn, "/api/v2/addresses/#{address.hash}/funded-by")
+
+      assert %{
+               "funded_by" => %{
+                 "from" => %{"hash" => from_hash, "name" => "Bridge", "is_contract" => true},
+                 "transaction_hash" => transaction_hash,
+                 "block_number" => block_number,
+                 "timestamp" => timestamp,
+                 "value" => "7"
+               }
+             } = json_response(request, 200)
+
+      assert from_hash == Address.checksum(funder.hash)
+      assert transaction_hash == to_string(funding.hash)
+      assert block_number == funding.block_number
+      assert timestamp == DateTime.to_iso8601(funding.block_timestamp)
+    end
+
+    test "get the first transfer to an EOA with code, and null for a contract", %{conn: conn} do
+      delegate = insert(:contract_address)
+      eoa_with_code = insert(:address, contract_code: "0xef0100" <> String.slice(to_string(delegate.hash), 2, 40))
+      contract = insert(:contract_address)
+
+      for address <- [eoa_with_code, contract],
+          do: :transaction |> insert(to_address: address, value: 7) |> with_block(status: :ok)
+
+      assert %{"funded_by" => %{"value" => "7"}} =
+               conn |> get("/api/v2/addresses/#{eoa_with_code.hash}/funded-by") |> json_response(200)
+
+      assert conn |> get("/api/v2/addresses/#{contract.hash}/funded-by") |> json_response(200) == %{"funded_by" => nil}
+    end
+  end
+
   describe "/addresses/{address_hash}/counters" do
     test "get 200 on non existing address", %{conn: conn} do
       address = build(:address)

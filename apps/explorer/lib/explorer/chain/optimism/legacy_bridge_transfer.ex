@@ -15,6 +15,7 @@ defmodule Explorer.Chain.Optimism.LegacyBridgeTransfer do
 
   alias Explorer.Application.Constants
   alias Explorer.Chain.{Data, Hash}
+  alias Explorer.Chain.Optimism.MessageRelay
   alias Explorer.Repo
 
   @typedoc """
@@ -52,6 +53,7 @@ defmodule Explorer.Chain.Optimism.LegacyBridgeTransfer do
   end
 
   @validated_constant "optimism_legacy_bridge_validated"
+  @max_checked_deposits 50
 
   @fields ~w(direction nonce transaction_hash block_number timestamp transfer_type transfer_from_address_hash
               transfer_to_address_hash l1_token_address_hash l2_token_address_hash transfer_amount message_hash
@@ -161,6 +163,41 @@ defmodule Explorer.Chain.Optimism.LegacyBridgeTransfer do
       |> where_address(address_filter)
 
     if is_nil(paging_key), do: query, else: where(query, [t], t.nonce < ^paging_key)
+  end
+
+  @doc """
+    Tells whether a v1 deposit of MNT to an address may have arrived on L2 by the given block. It is a reason to doubt
+    other data, so the rows that are not validated count too, and so do a deposit without a known relay and an address
+    with more deposits than are worth reading.
+
+    ## Parameters
+    - `address_hash`: The recipient on L2.
+    - `block_number`: The L2 block number.
+    - `options`: `[api?: true]` to read from the replica.
+  """
+  @spec mnt_deposit_arrived_by?(Hash.Address.t(), non_neg_integer(), keyword()) :: boolean()
+  def mnt_deposit_arrived_by?(address_hash, block_number, options \\ []) do
+    deposits =
+      from(t in __MODULE__,
+        order_by: [asc: t.block_number, asc: t.message_hash],
+        limit: @max_checked_deposits,
+        select: %{transfer_type: t.transfer_type, message_hash: t.message_hash}
+      )
+      |> where_direction(:deposit)
+      |> where_address({:transfer_to_address_hash, address_hash})
+
+    arrivals =
+      from(d in subquery(deposits),
+        left_join: relay in MessageRelay,
+        on: relay.message_hash == d.message_hash and relay.event_type == :RelayedMessage and relay.chain == :l2,
+        select: {d.transfer_type, relay.block_number}
+      )
+      |> select_repo(options).all()
+
+    length(arrivals) >= @max_checked_deposits or
+      Enum.any?(arrivals, fn {transfer_type, relay_block_number} ->
+        transfer_type == :mnt and (is_nil(relay_block_number) or relay_block_number <= block_number)
+      end)
   end
 
   @doc """

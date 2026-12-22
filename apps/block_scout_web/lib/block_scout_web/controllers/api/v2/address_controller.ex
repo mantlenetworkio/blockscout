@@ -50,7 +50,7 @@ defmodule BlockScoutWeb.API.V2.AddressController do
   alias BlockScoutWeb.Schemas.Helper, as: SchemasHelper
   alias Explorer.{Chain, Market, PagingOptions}
   alias Explorer.Chain.{Address, Beacon.Deposit, Block, Hash, Token, Transaction}
-  alias Explorer.Chain.Address.{CoinBalance, Counters}
+  alias Explorer.Chain.Address.{CoinBalance, Counters, Funding}
   alias Explorer.Chain.Cache.Counters.AddressCounters
 
   alias Explorer.Chain.Token.FiatValue
@@ -353,6 +353,58 @@ defmodule BlockScoutWeb.API.V2.AddressController do
             validations_count: to_string(0)
           })
       end
+    end
+  end
+
+  operation :funded_by,
+    summary: "Get the transfer that first funded an address",
+    description:
+      "Retrieves the first native coin transfer received by an externally owned account: its sender and transaction. " <>
+        "The result is null for a contract, and when there is no such transfer or it cannot be determined.",
+    parameters: [address_hash_param() | base_params()],
+    responses: [
+      ok: {"The transfer that first funded the specified address.", "application/json", Schemas.Address.FundedBy},
+      unprocessable_entity: JsonErrorResponse.response(),
+      forbidden: ForbiddenResponse.response()
+    ]
+
+  @doc """
+  Handles GET requests to `/api/v2/addresses/:address_hash_param/funded-by` endpoint.
+
+  ## Parameters
+  - conn: The connection struct (Plug.Conn.t()).
+  - params: A map of parameters.
+
+  ## Returns
+  - `{:format, :error}` if provided address_hash is invalid.
+  - `{:restricted_access, true}` if access is restricted.
+  - `Plug.Conn.t()` if the operation is successful.
+  """
+  @spec funded_by(Plug.Conn.t(), map()) :: {:format, :error} | {:restricted_access, true} | Plug.Conn.t()
+  def funded_by(conn, %{address_hash_param: address_hash_string} = params) do
+    with {:ok, address_hash} <- validate_address_hash(address_hash_string, params) do
+      conn
+      |> put_status(200)
+      |> render(:funded_by, %{funding: address_funding(address_hash)})
+    end
+  end
+
+  defp address_funding(address_hash) do
+    with {:ok, address} <- Chain.hash_to_address(address_hash, Keyword.merge(@api_true, necessity_by_association: %{})),
+         true <- not Address.smart_contract?(address) or Address.eoa_with_code?(address),
+         %{} = funding <- Funding.first(address_hash, @api_true) do
+      Map.put(funding, :from_address, funding_sender(funding.from_address_hash))
+    else
+      _ -> nil
+    end
+  end
+
+  defp funding_sender(address_hash) do
+    options = Keyword.merge(@api_true, necessity_by_association: @transaction_participant_necessity_by_association)
+
+    case Chain.hash_to_address(address_hash, options) do
+      {:ok, address} -> [address] |> maybe_preload_ens_and_metadata() |> List.first()
+      _ -> nil
     end
   end
 

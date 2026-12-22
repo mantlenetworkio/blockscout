@@ -4,7 +4,9 @@ defmodule Explorer.Utility.MissingBlockRangeTest do
 
   import Explorer.Factory
 
+  alias Ecto.Adapters.SQL.Sandbox
   alias Explorer.Chain.Block
+  alias Explorer.QueryPlanHelper
   alias Explorer.Repo
   alias Explorer.Utility.MissingBlockRange
 
@@ -446,6 +448,38 @@ defmodule Explorer.Utility.MissingBlockRangeTest do
     end
   end
 
+  describe "intersects_with_range/3" do
+    setup do
+      :ok = Sandbox.checkout(Repo)
+      Repo.delete_all(MissingBlockRange)
+
+      :ok
+    end
+
+    test "finds a range that shares at least one block" do
+      range = insert(:missing_block_range, from_number: 20, to_number: 10)
+
+      for {lower, higher} <- [{0, 10}, {0, 15}, {12, 15}, {10, 20}, {5, 25}, {20, 30}, {15, 15}] do
+        assert %{id: id} = MissingBlockRange.intersects_with_range(lower, higher)
+        assert id == range.id
+      end
+
+      for {lower, higher} <- [{0, 9}, {21, 30}, {0, 0}] do
+        assert is_nil(MissingBlockRange.intersects_with_range(lower, higher))
+      end
+    end
+
+    # The table has many ranges while blocks are caught up, and a miss would read them all without the index
+    test "is served by the index on ranges" do
+      for number <- 1..200,
+          do: insert(:missing_block_range, from_number: 1000 + number * 2, to_number: 1000 + number * 2)
+
+      assert QueryPlanHelper.plan("missing_block_ranges", fn ->
+               assert is_nil(MissingBlockRange.intersects_with_range(0, 500))
+             end) =~ "missing_block_ranges_no_overlap"
+    end
+  end
+
   describe "clear_batch/1" do
     setup do
       # Ensure the database is clean before each test
@@ -490,7 +524,7 @@ defmodule Explorer.Utility.MissingBlockRangeTest do
     setup do
       # blocks are inserted here, so unlike the rest of the module these tests
       # are run in a sandbox transaction instead of committing to the database
-      :ok = Ecto.Adapters.SQL.Sandbox.checkout(Repo)
+      :ok = Sandbox.checkout(Repo)
       Repo.delete_all(MissingBlockRange)
 
       :ok

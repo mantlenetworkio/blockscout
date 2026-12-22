@@ -521,36 +521,38 @@ defmodule Explorer.Utility.MissingBlockRange do
   end
 
   @doc """
-    Finds the first range in the table where the set, consisting of numbers from `lower_number` to `higher_number`, intersects.
+    Finds a range in the table that intersects the set of numbers from `lower_number` to `higher_number`.
 
     ## Parameters
     - `lower_number`: The lower bound of the range to check.
     - `higher_number`: The upper bound of the range to check.
+    - `options`: `api?: true` reads through the connection pool of the API instead of the one the indexer uses.
 
     ## Returns
-    - Returns `nil` if no intersecting ranges are found, or an `Explorer.Utility.MissingBlockRange` instance of the first intersecting range otherwise.
+    - Returns `nil` if no intersecting ranges are found, or an instance of `Explorer.Utility.MissingBlockRange` otherwise.
   """
-  @spec intersects_with_range(Block.block_number(), Block.block_number()) ::
+  @spec intersects_with_range(Block.block_number(), Block.block_number(), [Chain.api?()]) ::
           nil | __MODULE__.t()
-  def intersects_with_range(lower_number, higher_number)
+  def intersects_with_range(lower_number, higher_number, options \\ [])
       when is_integer(lower_number) and lower_number >= 0 and
              is_integer(higher_number) and lower_number <= higher_number do
+    # `from_number` is higher than `to_number`, so the range is to_number..from_number. The expression is the one of the
+    # `missing_block_ranges_no_overlap` index.
     query =
       from(
         r in __MODULE__,
-        # Note: from_number is higher than to_number, so in fact the range is to_number..from_number
-        # The first case: lower_number..to_number..higher_number
-        # The second case: lower_number..from_number..higher_number
-        # The third case: to_number..lower_number..higher_number..from_number
         where:
-          (^lower_number <= r.to_number and ^higher_number >= r.to_number) or
-            (^lower_number <= r.from_number and ^higher_number >= r.from_number) or
-            (^lower_number >= r.to_number and ^higher_number <= r.from_number),
+          fragment(
+            "int4range(?, ?, '[]') && int4range(?, ?, '[]')",
+            ^lower_number,
+            ^higher_number,
+            r.to_number,
+            r.from_number
+          ),
         limit: 1
       )
 
-    query
-    |> Repo.one()
+    Chain.select_repo(options).one(query)
   end
 
   @doc "Returns every missing interval intersecting the supplied ascending block range."

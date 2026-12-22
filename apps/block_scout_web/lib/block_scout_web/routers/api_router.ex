@@ -245,6 +245,7 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
       get("/:address_hash_param", V2.AddressController, :address)
       get("/:address_hash_param/tabs-counters", V2.AddressController, :tabs_counters)
       get("/:address_hash_param/counters", V2.AddressController, :counters)
+      get("/:address_hash_param/funded-by", V2.AddressController, :funded_by)
       get("/:address_hash_param/token-balances", V2.AddressController, :token_balances)
       get("/:address_hash_param/tokens", V2.AddressController, :tokens)
       get("/:address_hash_param/transactions", V2.AddressController, :transactions)

@@ -23,6 +23,20 @@ defmodule BlockScoutWeb.API.V2.AddressView do
     prepare_address(address, conn)
   end
 
+  def render("funded_by.json", %{funding: nil}), do: %{"funded_by" => nil}
+
+  def render("funded_by.json", %{funding: funding, conn: conn}) do
+    %{
+      "funded_by" => %{
+        "from" => Helper.address_with_info(conn, funding.from_address, funding.from_address_hash, true),
+        "transaction_hash" => funding.transaction_hash,
+        "block_number" => funding.block_number,
+        "timestamp" => funding.timestamp,
+        "value" => funding.value
+      }
+    }
+  end
+
   def render("token_balances.json", %{token_balances: token_balances}) do
     Enum.map(token_balances, &prepare_token_balance/1)
   end
