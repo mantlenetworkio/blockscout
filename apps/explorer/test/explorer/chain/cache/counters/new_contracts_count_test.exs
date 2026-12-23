@@ -28,6 +28,23 @@ defmodule Explorer.Chain.Cache.Counters.NewContractsCountTest do
     assert Chain.count_new_contracts_from_cache() == Decimal.new(2)
   end
 
+  test "does not count old contracts whose code has just been indexed" do
+    old_block = insert(:block, timestamp: Timex.shift(Timex.now(), days: -3))
+
+    :transaction
+    |> insert(created_contract_code_indexed_at: Timex.shift(Timex.now(), hours: -1))
+    |> with_block(old_block, status: :ok)
+
+    :transaction
+    |> insert(created_contract_code_indexed_at: Timex.shift(Timex.now(), hours: -1))
+    |> with_block(status: :ok)
+
+    start_supervised!(NewContractsCount)
+    NewContractsCount.consolidate()
+
+    assert Chain.count_new_contracts_from_cache() == Decimal.new(1)
+  end
+
   # On a chain with 164M transactions the bare comparison reads the index on created_contract_code_indexed_at (plan
   # cost 8.6), while an expression of the column made the count a parallel scan of every transaction (cost 11.4M,
   # 10+ min). Which index the planner picks depends on statistics a test database does not have, so the test pins the

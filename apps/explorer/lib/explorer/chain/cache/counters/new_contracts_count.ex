@@ -104,7 +104,9 @@ defmodule Explorer.Chain.Cache.Counters.NewContractsCount do
     query =
       from(transaction in Transaction,
         select: transaction,
-        where: transaction.status == ^:ok and transaction.created_contract_code_indexed_at >= ago(24, "hour")
+        where: transaction.status == ^:ok and transaction.created_contract_code_indexed_at >= ago(24, "hour"),
+        # contracts of older blocks may get their code indexed (or marked as indexed) now
+        where: transaction.block_timestamp >= ago(24, "hour")
       )
 
     query
