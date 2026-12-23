@@ -86,6 +86,36 @@ defmodule Explorer.Chain.Address.TokenTransfersTest do
       assert result.type == "OUT"
     end
 
+    test "neutralizes a token symbol that a spreadsheet would evaluate as a formula" do
+      address = insert(:address)
+      token = insert(:token, symbol: "=1+1")
+      transaction = :transaction |> insert(from_address: address) |> with_block()
+
+      insert(:token_transfer,
+        transaction: transaction,
+        block_number: transaction.block_number,
+        from_address: address,
+        token_contract_address: token.contract_address
+      )
+
+      {:ok, now} = DateTime.now("Etc/UTC")
+
+      [row] =
+        address.hash
+        |> AddressTokenTransfersCsvExporter.export(
+          now |> DateTime.add(-1, :minute) |> DateTime.to_iso8601(),
+          DateTime.to_iso8601(now),
+          [],
+          nil,
+          nil
+        )
+        |> Enum.to_list()
+        |> Enum.drop(1)
+        |> Enum.map(&(&1 |> IO.iodata_to_binary() |> String.trim() |> String.split(",")))
+
+      assert Enum.at(row, 8) == "'=1+1"
+    end
+
     test "fetches all token transfers" do
       address = insert(:address)
 
@@ -131,6 +161,78 @@ defmodule Explorer.Chain.Address.TokenTransfersTest do
         |> Enum.drop(1)
 
       assert Enum.count(result) == 400
+    end
+
+    test "skips transfers of blocks that lost consensus" do
+      address = insert(:address)
+
+      # the orphaned block is in the middle, as the period is converted to a range of consensus blocks
+      [first, _orphaned, last] =
+        for consensus? <- [true, false, true] do
+          transaction = :transaction |> insert(from_address: address) |> with_block()
+          transaction.block |> Ecto.Changeset.change(consensus: consensus?) |> Repo.update!()
+
+          insert(:token_transfer,
+            transaction: transaction,
+            from_address: address,
+            block: transaction.block,
+            block_number: transaction.block_number,
+            block_consensus: consensus?
+          )
+        end
+
+      {:ok, now} = DateTime.now("Etc/UTC")
+
+      transaction_hashes =
+        address.hash
+        |> AddressTokenTransfersCsvExporter.export(
+          now |> DateTime.add(-1, :minute) |> DateTime.to_iso8601(),
+          DateTime.to_iso8601(now),
+          [],
+          nil,
+          nil
+        )
+        |> Enum.to_list()
+        |> Enum.drop(1)
+        |> Enum.map(&(&1 |> IO.iodata_to_binary() |> String.split(",") |> hd()))
+
+      assert transaction_hashes == [to_string(last.transaction_hash), to_string(first.transaction_hash)]
+    end
+
+    test "keeps the latest transfers of the period when cut by the export limit" do
+      original_limit = Application.get_env(:explorer, :csv_export_limit)
+      Application.put_env(:explorer, :csv_export_limit, 2)
+      on_exit(fn -> Application.put_env(:explorer, :csv_export_limit, original_limit) end)
+
+      address = insert(:address)
+
+      [_oldest, middle, newest] =
+        Enum.map(1..3, fn _ ->
+          transaction =
+            :transaction
+            |> insert(from_address: address)
+            |> with_block()
+
+          insert(:token_transfer,
+            transaction: transaction,
+            from_address: address,
+            block_number: transaction.block_number
+          )
+        end)
+
+      {:ok, now} = DateTime.now("Etc/UTC")
+
+      from_period = DateTime.add(now, -1, :minute) |> DateTime.to_iso8601()
+      to_period = now |> DateTime.to_iso8601()
+
+      transaction_hashes =
+        address.hash
+        |> AddressTokenTransfersCsvExporter.export(from_period, to_period, [], nil, nil)
+        |> Enum.to_list()
+        |> Enum.drop(1)
+        |> Enum.map(&(&1 |> IO.iodata_to_binary() |> String.split(",") |> hd()))
+
+      assert transaction_hashes == [to_string(newest.transaction_hash), to_string(middle.transaction_hash)]
     end
   end
 end

@@ -22,10 +22,10 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
   def export(address_hash, from_period, to_period, options, filter_type, filter_value) do
     {from_block, to_block} = Helper.block_from_period(from_period, to_period)
 
-    paging_options = %PagingOptions{Helper.paging_options() | asc_order: true}
-
+    # newest first, so that an export cut by the limit keeps the latest
+    # transfers of the period, same as transactions and logs exports
     address_hash
-    |> fetch_all_token_transfers(from_block, to_block, filter_type, filter_value, paging_options, options)
+    |> fetch_all_token_transfers(from_block, to_block, filter_type, filter_value, Helper.paging_options(), options)
     |> to_csv_format(address_hash)
     |> Helper.dump_to_stream()
   end
@@ -129,7 +129,7 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
           from_block
           |> query_address_hash_to_token_transfers_including_contract(to_block, address_hash, filter_type, filter_value)
           |> ExplorerHelper.maybe_hide_scam_addresses(:token_contract_address_hash, options)
-          |> order_by([token_transfer], asc: token_transfer.block_number, asc: token_transfer.log_index)
+          |> order_by([token_transfer], desc: token_transfer.block_number, desc: token_transfer.log_index)
 
         query
         |> handle_token_transfer_paging_options(paging_options)
@@ -141,7 +141,7 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
 
   defp query_address_hash_to_token_transfers_including_contract(nil, to_block, address_hash, filter_type, filter_value)
        when not is_nil(to_block) do
-    TokenTransfer
+    TokenTransfer.only_consensus_transfers_query()
     |> Helper.where_address_hash(address_hash, filter_type, filter_value)
     |> where([token_transfer], token_transfer.block_number <= ^to_block)
   end
@@ -154,7 +154,7 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
          filter_value
        )
        when not is_nil(from_block) do
-    TokenTransfer
+    TokenTransfer.only_consensus_transfers_query()
     |> Helper.where_address_hash(address_hash, filter_type, filter_value)
     |> where([token_transfer], token_transfer.block_number >= ^from_block)
   end
@@ -167,13 +167,13 @@ defmodule Explorer.Chain.CsvExport.Address.TokenTransfers do
          filter_value
        )
        when not is_nil(from_block) and not is_nil(to_block) do
-    TokenTransfer
+    TokenTransfer.only_consensus_transfers_query()
     |> Helper.where_address_hash(address_hash, filter_type, filter_value)
     |> where([token_transfer], token_transfer.block_number >= ^from_block and token_transfer.block_number <= ^to_block)
   end
 
   defp query_address_hash_to_token_transfers_including_contract(_, _, address_hash, filter_type, filter_value) do
-    TokenTransfer
+    TokenTransfer.only_consensus_transfers_query()
     |> Helper.where_address_hash(address_hash, filter_type, filter_value)
   end
 
