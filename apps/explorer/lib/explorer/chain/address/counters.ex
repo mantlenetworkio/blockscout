@@ -6,7 +6,7 @@ defmodule Explorer.Chain.Address.Counters do
   use Utils.RuntimeEnvHelper,
     chain_identity: [:explorer, :chain_identity]
 
-  import Ecto.Query, only: [from: 2, limit: 2, select: 3, union: 2, union_all: 2, where: 3]
+  import Ecto.Query, only: [from: 2, limit: 2, order_by: 3, select: 3, union: 2, union_all: 2, where: 3]
 
   import Explorer.Chain,
     only: [select_repo: 1, wrapped_union_subquery: 1]
@@ -95,8 +95,8 @@ defmodule Explorer.Chain.Address.Counters do
     validated_blocks_query = address_hash |> address_hash_to_validated_blocks_query() |> select([_], 1)
     logs_query = address_hash |> address_hash_to_logs_query() |> select([_], 1)
     token_balances_query = address_hash |> address_hash_to_token_balances_query() |> select([_], 1)
-    token_transfers_from_query = from(tt in TokenTransfer, where: tt.from_address_hash == ^address_hash, select: 1)
-    token_transfers_to_query = from(tt in TokenTransfer, where: tt.to_address_hash == ^address_hash, select: 1)
+    token_transfers_from_query = token_transfers_existence_query(address_hash, :from_address_hash)
+    token_transfers_to_query = token_transfers_existence_query(address_hash, :to_address_hash)
     withdrawals_query = Withdrawal.address_hash_to_withdrawals_existence_query(address_hash)
 
     query =
@@ -105,12 +105,32 @@ defmodule Explorer.Chain.Address.Counters do
           has_validated_blocks: exists(validated_blocks_query),
           has_logs: exists(logs_query),
           has_tokens: exists(token_balances_query),
-          has_token_transfers: exists(token_transfers_from_query) or exists(token_transfers_to_query),
+          has_token_transfers:
+            not is_nil(subquery(token_transfers_from_query)) or not is_nil(subquery(token_transfers_to_query)),
           has_beacon_chain_withdrawals: exists(withdrawals_query)
         }
       )
 
     select_repo(options).one(query)
+  end
+
+  # Existence check of token transfers sent from / received by the address,
+  # as a scalar subquery: `(SELECT 1 ... ORDER BY block_number DESC LIMIT 1)`.
+  #
+  # For an address estimated to match a large share of `token_transfers`,
+  # PostgreSQL runs a plain `exists(...)` as a sequential scan, expecting a hit
+  # within the first few heap pages, while the first matching row may be far
+  # into the table. PostgreSQL strips `ORDER BY`/`LIMIT` from `EXISTS`
+  # subqueries, so the way to pin the `(<address field>, block_number)` index is
+  # a scalar subquery ordered by the indexed column; the caller compares its
+  # result with `NULL`.
+  @spec token_transfers_existence_query(Hash.Address.t(), :from_address_hash | :to_address_hash) :: Ecto.Query.t()
+  defp token_transfers_existence_query(address_hash, address_field) do
+    TokenTransfer
+    |> where([tt], field(tt, ^address_field) == ^address_hash)
+    |> order_by([tt], desc: tt.block_number)
+    |> limit(1)
+    |> select([_], 1)
   end
 
   @doc """

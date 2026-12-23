@@ -5,6 +5,7 @@ defmodule Explorer.Chain.Metrics.Queries.IndexerMetricsTest do
   import Explorer.Factory
 
   alias Explorer.Chain.Metrics.Queries.IndexerMetrics
+  alias Explorer.Chain.SmartContract
   alias Explorer.Chain.ScaledUi.TokenState
   alias Explorer.Repo
 
@@ -365,6 +366,68 @@ defmodule Explorer.Chain.Metrics.Queries.IndexerMetricsTest do
       insert(:token_balance, value_fetched_at: DateTime.utc_now())
 
       assert IndexerMetrics.missing_archival_token_balances_count() == 0
+    end
+
+    test "counts only the token balances the archival fetcher fetches" do
+      previous_config =
+        Application.get_env(:indexer, Indexer.Fetcher.TokenBalance.Historical.Supervisor)
+
+      on_exit(fn ->
+        Application.put_env(:indexer, Indexer.Fetcher.TokenBalance.Historical.Supervisor, previous_config)
+      end)
+
+      Application.put_env(
+        :indexer,
+        Indexer.Fetcher.TokenBalance.Historical.Supervisor,
+        Keyword.merge(previous_config || [], disabled?: false)
+      )
+
+      insert(:token_balance, token_type: "ERC-20", value_fetched_at: nil)
+      insert(:token_balance, token_type: "ERC-20", value: nil)
+      insert(:token_balance, token_type: "ERC-721", value_fetched_at: nil)
+      insert(:token_balance, token_type: "ERC-1155", value_fetched_at: nil)
+
+      assert IndexerMetrics.missing_archival_token_balances_count() == 4
+
+      # the fetcher skips ERC-721 balances of the burn address and ERC-7984 balances
+      burn_address = insert(:address, hash: SmartContract.burn_address_hash_string())
+      insert(:token_balance, token_type: "ERC-721", address: burn_address, value_fetched_at: nil)
+      insert(:token_balance, token_type: "ERC-7984", value_fetched_at: nil)
+
+      assert IndexerMetrics.missing_archival_token_balances_count() == 4
+    end
+
+    test "reads the partial index of unfetched token balances" do
+      previous_config =
+        Application.get_env(:indexer, Indexer.Fetcher.TokenBalance.Historical.Supervisor)
+
+      Application.put_env(:indexer, Indexer.Fetcher.TokenBalance.Historical.Supervisor, disabled?: false)
+
+      test_pid = self()
+      handler_id = {__MODULE__, :archival_token_balances_query}
+
+      :telemetry.attach(
+        handler_id,
+        [:explorer, :repo, :query],
+        fn _event, _measurements, %{query: query}, _config ->
+          if query =~ "address_token_balances", do: send(test_pid, {:token_balances_query, query})
+        end,
+        nil
+      )
+
+      on_exit(fn ->
+        :telemetry.detach(handler_id)
+        Application.put_env(:indexer, Indexer.Fetcher.TokenBalance.Historical.Supervisor, previous_config)
+      end)
+
+      IndexerMetrics.missing_archival_token_balances_count()
+      assert_received {:token_balances_query, query}
+
+      # the test table is empty, so the planner would scan it whatever the filter
+      Repo.query!("SET LOCAL enable_seqscan = off")
+      %{rows: rows} = Repo.query!("EXPLAIN " <> query)
+
+      assert Enum.any?(rows, fn [line] -> line =~ "unfetched_address_token_balances_v2_index" end)
     end
   end
 
