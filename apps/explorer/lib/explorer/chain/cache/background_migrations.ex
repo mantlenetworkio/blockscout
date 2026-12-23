@@ -93,6 +93,7 @@ defmodule Explorer.Chain.Cache.BackgroundMigrations do
     OptimismDepositTransfers,
     OptimismWithdrawalTransfers,
     SanitizeDuplicatedLogIndexLogs,
+    SanitizeVerifiedAddresses,
     TokenTransferTokenType,
     TransactionsDenormalization
   }
@@ -515,8 +516,17 @@ defmodule Explorer.Chain.Cache.BackgroundMigrations do
     )
   end
 
+  # The sanitizer runs on indexer nodes only and on every start of them, so the
+  # other nodes read its status from the database. A negative answer is not
+  # cached: the status is a primary key lookup, and a cached `false` would
+  # outlive the sanitizer on a node which the indexer does not propagate to.
   defp handle_fallback(:sanitize_verified_addresses_finished) do
-    {:return, false}
+    if SanitizeVerifiedAddresses.migration_finished?() do
+      set_sanitize_verified_addresses_finished(true)
+      {:return, true}
+    else
+      {:return, false}
+    end
   end
 
   defp set_and_return_migration_status(migration_module, status_setter) do
