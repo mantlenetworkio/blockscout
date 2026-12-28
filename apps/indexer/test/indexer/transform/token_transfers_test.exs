@@ -6,6 +6,8 @@ defmodule Indexer.Transform.TokenTransfersTest do
 
   alias Indexer.Transform.TokenTransfers
 
+  @chain_type Application.compile_env(:explorer, :chain_type)
+
   describe "parse/1" do
     test "parse/1 parses logs for tokens and token transfers" do
       [log_1, _log_2, log_3, weth_deposit_log, weth_withdrawal_log] =
@@ -687,7 +689,76 @@ defmodule Indexer.Transform.TokenTransfersTest do
     end
   end
 
-  if Application.compile_env(:explorer, :chain_type) == :arc do
+  if @chain_type != :arc do
+    describe "parse/1 with EIP-7708 protocol logs" do
+      test "ignores Transfer logs emitted by the EIP-7708 system address" do
+        log = %{
+          address_hash: Explorer.Chain.TokenTransfer.eip7708_system_address(),
+          block_number: 1,
+          block_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          data: "0x0000000000000000000000000000000000000000000000000de0b6b3a7640000",
+          first_topic: Explorer.Chain.TokenTransfer.constant(),
+          fourth_topic: nil,
+          index: 0,
+          second_topic: "0x0000000000000000000000001000000000000000000000000000000000000001",
+          third_topic: "0x0000000000000000000000002000000000000000000000000000000000000002",
+          transaction_hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+
+        assert %{tokens: [], token_transfers: []} = TokenTransfers.parse([log])
+      end
+
+      test "ignores Transfer logs emitted by the EIP-7708 system address in checksummed form" do
+        log = %{
+          address_hash: "0xffffFFFfFFffffffffffffffFfFFFfffFFFfFFfE",
+          block_number: 1,
+          block_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          data: "0x0000000000000000000000000000000000000000000000000de0b6b3a7640000",
+          first_topic: Explorer.Chain.TokenTransfer.constant(),
+          fourth_topic: nil,
+          index: 0,
+          second_topic: "0x0000000000000000000000001000000000000000000000000000000000000001",
+          third_topic: "0x0000000000000000000000002000000000000000000000000000000000000002",
+          transaction_hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+
+        assert %{tokens: [], token_transfers: []} = TokenTransfers.parse([log])
+      end
+
+      test "keeps the ERC-20 transfers next to EIP-7708 logs" do
+        token_address = "0xdeaddeaddeaddeaddeaddeaddeaddeaddead1111"
+
+        native_transfer_log = %{
+          address_hash: Explorer.Chain.TokenTransfer.eip7708_system_address(),
+          block_number: 1,
+          block_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          data: "0x0000000000000000000000000000000000000000000000000de0b6b3a7640000",
+          first_topic: Explorer.Chain.TokenTransfer.constant(),
+          fourth_topic: nil,
+          index: 0,
+          second_topic: "0x0000000000000000000000001000000000000000000000000000000000000001",
+          third_topic: "0x0000000000000000000000002000000000000000000000000000000000000002",
+          transaction_hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+
+        erc20_transfer_log = %{
+          native_transfer_log
+          | address_hash: token_address,
+            index: 1,
+            data: "0x0000000000000000000000000000000000000000000000001bc16d674ec80000"
+        }
+
+        assert %{
+                 tokens: [%{contract_address_hash: ^token_address, type: "ERC-20"}],
+                 token_transfers: [%{token_contract_address_hash: ^token_address, log_index: 1, amount: amount}]
+               } = TokenTransfers.parse([native_transfer_log, erc20_transfer_log])
+
+        assert Decimal.equal?(amount, Decimal.new("2000000000000000000"))
+      end
+    end
+  end
+
+  if @chain_type == :arc do
     describe "parse/1 on Arc chain" do
       @arc_native_token "0x3600000000000000000000000000000000000000"
       @arc_system "0x1800000000000000000000000000000000000000"
