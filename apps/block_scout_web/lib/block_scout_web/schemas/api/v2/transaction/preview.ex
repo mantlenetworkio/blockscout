@@ -28,7 +28,7 @@ defmodule BlockScoutWeb.Schemas.API.V2.Transaction.PreviewAddress do
       metadata: %Schema{
         allOf: [Proxy.Metadata],
         description:
-          "Address metadata tags from the Metadata microservice. Populated only when preload_metadata=true is passed.",
+          "Address metadata tags: the public label of the address and the tags from the Metadata microservice. Populated only when preload_metadata=true is passed.",
         nullable: true
       }
     },

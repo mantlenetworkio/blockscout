@@ -1150,7 +1150,11 @@ defmodule BlockScoutWeb.API.V2.TransactionController do
 
       conn
       |> put_status(200)
-      |> render(:preview, %{transaction: preloaded, decode_input: params[:decode_input] == true})
+      |> render(:preview, %{
+        transaction: preloaded,
+        decode_input: params[:decode_input] == true,
+        metadata?: params[:preload_metadata] == true
+      })
     end
   end
 

@@ -4015,6 +4015,23 @@ defmodule BlockScoutWeb.API.V2.TransactionControllerTest do
       assert %{"to" => %{"metadata" => nil}} = response
     end
 
+    test "returns the public label only when preload_metadata is requested", %{conn: conn, bypass: bypass} do
+      Bypass.expect_once(bypass, "GET", "/api/v1/metadata", fn conn ->
+        Plug.Conn.resp(conn, 200, Jason.encode!(%{"addresses" => %{}}))
+      end)
+
+      labeled = insert(:address, hash: "0x4200000000000000000000000000000000000010")
+      transaction = :transaction |> insert(to_address: labeled) |> with_block(status: :ok)
+      path = "/api/v2/transactions/#{to_string(transaction.hash)}/preview"
+
+      assert %{"to" => %{"metadata" => nil}} = conn |> get(path) |> json_response(200)
+
+      assert %{
+               "from" => %{"metadata" => nil},
+               "to" => %{"metadata" => %{"tags" => [%{"name" => "Mantle: L2 Standard Bridge"}]}}
+             } = conn |> get(path, %{"preload_metadata" => "true"}) |> json_response(200)
+    end
+
     test "queries no microservice when neither preload is requested", %{conn: conn} do
       transaction = :transaction |> insert() |> with_block(status: :ok)
 

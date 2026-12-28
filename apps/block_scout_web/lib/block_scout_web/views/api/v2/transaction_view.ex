@@ -26,6 +26,7 @@ defmodule BlockScoutWeb.API.V2.TransactionView do
     Wei
   }
 
+  alias Explorer.Chain.Address.PublicLabel
   alias Explorer.Chain.Block.Reward
   alias Explorer.Chain.Cache.BlockNumber
   alias Explorer.Chain.Cache.Counters.AverageBlockTime
@@ -87,7 +88,7 @@ defmodule BlockScoutWeb.API.V2.TransactionView do
     |> prepare_transaction(conn, true, block_height, nil, decoded_input, nil)
   end
 
-  def render("preview.json", %{transaction: transaction, decode_input: decode_input}) do
+  def render("preview.json", %{transaction: transaction, decode_input: decode_input, metadata?: metadata?}) do
     decoded_input =
       if decode_input do
         [decoded] = Transaction.decode_transactions([transaction], true, @api_true)
@@ -98,8 +99,8 @@ defmodule BlockScoutWeb.API.V2.TransactionView do
       "status" => transaction.status,
       "timestamp" => block_timestamp(transaction),
       "method" => Transaction.method_name(transaction, decoded_input),
-      "from" => preview_address(transaction.from_address, transaction.from_address_hash),
-      "to" => preview_address(transaction.to_address, transaction.to_address_hash)
+      "from" => preview_address(transaction.from_address, transaction.from_address_hash, metadata?),
+      "to" => preview_address(transaction.to_address, transaction.to_address_hash, metadata?)
     }
   end
 
@@ -979,7 +980,12 @@ defmodule BlockScoutWeb.API.V2.TransactionView do
   def block_timestamp(%Block{} = block), do: block.timestamp
   def block_timestamp(_), do: nil
 
-  defp preview_address(%Address{} = address, _hash) do
+  defp preview_address(address, hash, true) do
+    preview = preview_address(address, hash, false)
+    preview && PublicLabel.put(preview)
+  end
+
+  defp preview_address(%Address{} = address, _hash, false) do
     %{
       "hash" => Address.checksum(address),
       "name" => Helper.address_name(address),
@@ -988,9 +994,9 @@ defmodule BlockScoutWeb.API.V2.TransactionView do
     }
   end
 
-  defp preview_address(_, nil), do: nil
+  defp preview_address(_, nil, false), do: nil
 
-  defp preview_address(_, hash) do
+  defp preview_address(_, hash, false) do
     %{
       "hash" => Address.checksum(hash),
       "name" => nil,

@@ -6,7 +6,7 @@ defmodule BlockScoutWeb.API.V2.Helper do
   use Utils.CompileTimeEnvHelper, chain_type: [:explorer, :chain_type]
 
   alias Ecto.Association.NotLoaded
-  alias Explorer.Chain.{Address, Address.Reputation}
+  alias Explorer.Chain.{Address, Address.PublicLabel, Address.Reputation}
   alias Explorer.Chain.SmartContract.Proxy
   alias Explorer.Chain.Transaction.History.TransactionStats
 
@@ -104,6 +104,7 @@ defmodule BlockScoutWeb.API.V2.Helper do
       "ens_domain_name" => address.ens_domain_name,
       "metadata" => address.metadata
     }
+    |> PublicLabel.put()
     |> address_chain_type_fields(address)
   end
 
@@ -116,6 +117,7 @@ defmodule BlockScoutWeb.API.V2.Helper do
     |> address_with_info(address_hash)
     |> Map.put("ens_domain_name", address_info[:ens_domain_name])
     |> Map.put("metadata", address_info[:metadata])
+    |> PublicLabel.put()
   end
 
   def address_with_info(nil, nil) do
@@ -135,6 +137,7 @@ defmodule BlockScoutWeb.API.V2.Helper do
       "ens_domain_name" => nil,
       "metadata" => nil
     }
+    |> PublicLabel.put()
   end
 
   defp address_reputation_if_loaded(%Address{reputation: %Reputation{reputation: reputation}}) do
