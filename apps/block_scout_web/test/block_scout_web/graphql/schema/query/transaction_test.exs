@@ -553,5 +553,40 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.TransactionTest do
       assert page3["page_info"] == %{"has_next_page" => false, "has_previous_page" => true}
       assert Enum.all?(page3["edges"], &(&1["node"]["index"] in 4..5))
     end
+
+    test "internal_transactions rejects a cursor that the API does not issue", %{conn: conn} do
+      transaction = insert(:transaction) |> with_block()
+
+      insert(:internal_transaction_create,
+        transaction: transaction,
+        transaction_index: transaction.index,
+        index: 0,
+        block_number: transaction.block_number
+      )
+
+      query = """
+      query ($hash: FullHash!, $first: Int!, $after: String!) {
+        transaction(hash: $hash) {
+          internal_transactions(first: $first, after: $after) {
+            edges {
+              cursor
+            }
+          }
+        }
+      }
+      """
+
+      for offset <- ["-5", "-" <> String.duplicate("7", 100), String.duplicate("7", 100)] do
+        variables = %{
+          "hash" => to_string(transaction.hash),
+          "first" => 1,
+          "after" => Base.encode64("arrayconnection:" <> offset)
+        }
+
+        response = conn |> post("/api/v1/graphql", query: query, variables: variables) |> json_response(200)
+
+        assert %{"errors" => [%{"message" => "Invalid cursor provided as `after` argument"}]} = response
+      end
+    end
   end
 end
