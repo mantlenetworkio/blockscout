@@ -9,6 +9,7 @@ defmodule BlockScoutWeb.GraphQL.Schema do
   alias Absinthe.Middleware.Dataloader, as: AbsintheDataloaderMiddleware
   alias Absinthe.Plugin, as: AbsinthePlugin
 
+  alias BlockScoutWeb.GraphQL.Complexity
   alias BlockScoutWeb.GraphQL.Middleware.ApiEnabled, as: ApiEnabledMiddleware
 
   alias BlockScoutWeb.GraphQL.Resolvers.{
@@ -94,13 +95,7 @@ defmodule BlockScoutWeb.GraphQL.Schema do
 
       resolve(&TokenTransfer.get_by/3)
 
-      complexity(fn
-        %{first: first}, child_complexity ->
-          first * child_complexity
-
-        %{last: last}, child_complexity ->
-          last * child_complexity
-      end)
+      complexity(&Complexity.connection/2)
     end
 
     @desc "Gets a transaction by hash."

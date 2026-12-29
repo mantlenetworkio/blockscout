@@ -6,7 +6,7 @@ defmodule BlockScoutWeb.SubscriptionCase do
 
   use ExUnit.CaseTemplate
 
-  import Phoenix.ChannelTest, only: [connect: 2]
+  import Phoenix.ChannelTest, only: [connect: 3]
 
   @endpoint BlockScoutWeb.Endpoint
 
@@ -20,7 +20,9 @@ defmodule BlockScoutWeb.SubscriptionCase do
 
   @dialyzer {:nowarn_function, __ex_unit_setup_0: 1}
   setup do
-    {:ok, socket} = connect(BlockScoutWeb.UserSocket, %{})
+    {:ok, socket} =
+      connect(BlockScoutWeb.UserSocket, %{}, %{peer_data: %{address: {127, 0, 0, 1}}, x_headers: []})
+
     {:ok, socket} = Absinthe.Phoenix.SubscriptionTest.join_absinthe(socket)
 
     {:ok, socket: socket}

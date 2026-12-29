@@ -169,6 +169,22 @@ defmodule BlockScoutWeb.Plug.RateLimitTest do
       assert get_resp_header(last_request, "x-ratelimit-reset") |> hd() |> String.to_integer() > 0
     end
 
+    test "applies the limit of the GraphQL API to longer and to encoded paths of its routes", %{conn: conn} do
+      Application.put_env(:block_scout_web, Api.GraphQL,
+        rate_limit_disabled?: false,
+        limit_by_ip: 1,
+        time_interval_limit_by_ip: 60_000,
+        global_limit: 100,
+        time_interval_limit: 1_000
+      )
+
+      assert conn |> post("/api/v1/graphql/any", %{query: "{}"}) |> get_resp_header("x-ratelimit-limit") == ["1"]
+      assert conn |> post("/api/v1/graphql", %{query: "{}"}) |> Map.get(:status) == 429
+      assert conn |> post("/graphiql/any", %{query: "{}"}) |> Map.get(:status) == 429
+      assert conn |> post("/api/%761/%67raphql", %{query: "{}"}) |> Map.get(:status) == 429
+      assert conn |> post("/%67raphiql", %{query: "{}"}) |> Map.get(:status) == 429
+    end
+
     test "handles GraphQL requests with global limit", %{conn: conn} do
       Application.put_env(:block_scout_web, Api.GraphQL,
         rate_limit_disabled?: false,

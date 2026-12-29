@@ -101,9 +101,12 @@ defmodule BlockScoutWeb.Plug.RateLimit do
       |> elem(1)
   end
 
+  # The GraphQL routes are forwards, which answer longer paths too, and the router matches decoded segments
   defp graphql?(conn) do
-    request_path = request_path(conn)
-    request_path == "api/v1/graphql" or request_path == "graphiql"
+    case conn.path_info |> Enum.take(3) |> Enum.map(&URI.decode/1) do
+      ["graphiql" | _] -> true
+      path -> path == ["api", "v1", "graphql"]
+    end
   end
 
   defp request_path(conn) do

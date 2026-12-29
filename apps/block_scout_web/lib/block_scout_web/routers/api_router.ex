@@ -101,12 +101,13 @@ defmodule BlockScoutWeb.Routers.ApiRouter do
     plug(
       Plug.Parsers,
       parsers: [:json, Absinthe.Plug.Parser],
-      json_decoder: Poison,
+      json_decoder: Jason,
       body_reader: {BlockScoutWeb.GraphQL.BodyReader, :read_body, []}
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api)
     plug(:accepts, ["json"])
+    plug(BlockScoutWeb.Plug.GraphQLBatchLimit)
     plug(BlockScoutWeb.Plug.GraphQLSchemaIntrospection)
   end
 

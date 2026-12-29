@@ -5,6 +5,7 @@ defmodule BlockScoutWeb.GraphQL.Celo.QueryFields do
   """
 
   alias BlockScoutWeb.GraphQL.Celo.Resolvers.TokenTransferTransaction
+  alias BlockScoutWeb.GraphQL.Complexity
 
   use Absinthe.Schema.Notation
   use Absinthe.Relay.Schema, :modern
@@ -18,11 +19,7 @@ defmodule BlockScoutWeb.GraphQL.Celo.QueryFields do
 
         resolve(&TokenTransferTransaction.get_by/3)
 
-        complexity(fn
-          %{first: first}, child_complexity -> first * child_complexity
-          %{last: last}, child_complexity -> last * child_complexity
-          %{}, _child_complexity -> 0
-        end)
+        complexity(&Complexity.connection/2)
       end
     end
   end

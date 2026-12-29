@@ -370,7 +370,7 @@ defmodule BlockScoutWeb.RateLimit do
     end
   end
 
-  defp valid_api_key?(api_key), do: !is_nil(api_key) && String.trim(api_key) !== ""
+  defp valid_api_key?(api_key), do: is_binary(api_key) && String.trim(api_key) !== ""
 
   defp get_api_key(conn) do
     case Conn.get_req_header(conn, "x-api-key") do

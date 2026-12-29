@@ -95,6 +95,22 @@ defmodule BlockScoutWeb.GraphQL.Schema.Query.TokenTransfersTest do
              }
     end
 
+    test "complexity counts the requested nodes when only __typename is selected", %{conn: conn} do
+      address = insert(:contract_address)
+
+      for {first, valid?} <- [{10, true}, {1_000_000, false}] do
+        query = ~s|{ token_transfers(token_contract_address_hash: "#{address.hash}", first: #{first}) { __typename } }|
+        response = conn |> post("/api/v1/graphql", query: query) |> json_response(200)
+
+        if valid? do
+          assert response == %{"data" => %{"token_transfers" => %{"__typename" => "TokenTransferConnection"}}}
+        else
+          assert %{"errors" => [%{"message" => message} | _]} = response
+          assert message =~ "Field token_transfers is too complex"
+        end
+      end
+    end
+
     test "complexity correlates to first or last argument", %{conn: conn} do
       address = insert(:contract_address)
 

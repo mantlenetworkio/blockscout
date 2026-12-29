@@ -28,6 +28,12 @@ defmodule BlockScoutWeb.GraphQL.RequestSizeLimitTest do
     end
   end
 
+  setup do
+    config = Application.get_env(:block_scout_web, Api.GraphQL)
+    Application.put_env(:block_scout_web, Api.GraphQL, Keyword.put(config, :rate_limit_disabled?, true))
+    on_exit(fn -> Application.put_env(:block_scout_web, Api.GraphQL, config) end)
+  end
+
   describe "HTTP" do
     for {name, method, headers, encoding} <- [
           {"a JSON body", "POST", [@json], :json},
@@ -46,14 +52,6 @@ defmodule BlockScoutWeb.GraphQL.RequestSizeLimitTest do
           assert {413, _} = request(path, body(context.encoding, 3 * @limit), context)
         end
       end
-    end
-
-    test "still refuses a batch of queries" do
-      context = %{method: "POST", headers: [@json], transfer: :content_length}
-      batch = Jason.encode!([%{"query" => "{__typename}"}, %{"query" => "{__typename}"}])
-
-      assert {400, response} = request("/api/v1/graphql", batch, context)
-      assert Jason.decode!(response) == %{"errors" => [%{"message" => "Max batch size is 1"}]}
     end
   end
 

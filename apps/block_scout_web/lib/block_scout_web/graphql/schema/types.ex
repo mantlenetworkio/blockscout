@@ -3,6 +3,7 @@ defmodule BlockScoutWeb.GraphQL.Schema.Transaction do
   @moduledoc false
   use Utils.CompileTimeEnvHelper, chain_identity: [:explorer, :chain_identity]
 
+  alias BlockScoutWeb.GraphQL.Complexity
   alias BlockScoutWeb.GraphQL.Resolvers.{Block, InternalTransaction}
 
   case @chain_identity do
@@ -54,7 +55,7 @@ defmodule BlockScoutWeb.GraphQL.Schema.Transaction do
           arg(:count, :integer)
           resolve(&InternalTransaction.get_by/3)
 
-          complexity(fn params, child_complexity -> process_complexity(params, child_complexity) end)
+          complexity(&Complexity.connection/2)
         end
 
         unquote_splicing(@chain_type_fields)
@@ -118,6 +119,8 @@ defmodule BlockScoutWeb.GraphQL.Schema.Types do
 
   import Absinthe.Resolution.Helpers
 
+  alias BlockScoutWeb.GraphQL.Complexity
+
   alias BlockScoutWeb.GraphQL.Resolvers.{
     Token,
     TokenTransfer,
@@ -159,14 +162,14 @@ defmodule BlockScoutWeb.GraphQL.Schema.Types do
       arg(:order, type: :sort_order, default_value: :desc)
       resolve(&Transaction.get_by/3)
 
-      complexity(fn params, child_complexity -> process_complexity(params, child_complexity) end)
+      complexity(&Complexity.connection/2)
     end
 
     connection field(:token_transfers, node_type: :token_transfer) do
       arg(:count, :integer)
       resolve(&TokenTransfer.get_by/3)
 
-      complexity(fn params, child_complexity -> process_complexity(params, child_complexity) end)
+      complexity(&Complexity.connection/2)
     end
   end
 
@@ -278,18 +281,5 @@ defmodule BlockScoutWeb.GraphQL.Schema.Types do
 
   def internal_transaction_id_fetcher(%{transaction_hash: transaction_hash, index: index}, _) do
     Jason.encode!(%{transaction_hash: to_string(transaction_hash), index: index})
-  end
-
-  defp process_complexity(params, child_complexity) do
-    case params do
-      %{first: first} ->
-        first * child_complexity
-
-      %{last: last} ->
-        last * child_complexity
-
-      %{} ->
-        0
-    end
   end
 end

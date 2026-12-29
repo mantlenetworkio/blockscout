@@ -55,13 +55,14 @@ defmodule BlockScoutWeb.Router do
     plug(
       Plug.Parsers,
       parsers: [:json, Absinthe.Plug.Parser],
-      json_decoder: Poison,
+      json_decoder: Jason,
       body_reader: {BlockScoutWeb.GraphQL.BodyReader, :read_body, []}
     )
 
     plug(BlockScoutWeb.Plug.Logger, application: :api)
     plug(:accepts, ["json"])
     plug(BlockScoutWeb.Plug.RateLimit)
+    plug(BlockScoutWeb.Plug.GraphQLBatchLimit)
   end
 
   pipeline :rate_limit do
