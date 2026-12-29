@@ -46,7 +46,8 @@ defmodule BlockScoutWeb.Endpoint do
     plug(BlockScoutWeb.Prometheus.Exporter)
     plug(BlockScoutWeb.HealthRouter)
   else
-    socket("/socket", BlockScoutWeb.UserSocket, websocket: [timeout: 45_000])
+    # This socket also answers GraphQL documents, so a message has the limit of a GraphQL request body
+    socket("/socket", BlockScoutWeb.UserSocket, websocket: [timeout: 45_000, max_frame_size: 100_000])
     socket("/socket/v2", BlockScoutWeb.V2.UserSocket, websocket: [timeout: 45_000])
 
     # Serve at "/" the static files from "priv/static" directory.

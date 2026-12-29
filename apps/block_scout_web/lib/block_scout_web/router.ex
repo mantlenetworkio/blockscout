@@ -50,6 +50,8 @@ defmodule BlockScoutWeb.Router do
   end
 
   pipeline :api_v1_graphql do
+    plug(BlockScoutWeb.GraphQL.BodyReader)
+
     plug(
       Plug.Parsers,
       parsers: [:json, Absinthe.Plug.Parser],

@@ -19,6 +19,10 @@ defmodule BlockScoutWeb.ErrorView do
     "Forbidden"
   end
 
+  def render("413." <> _type, _assigns) do
+    "Request body too large"
+  end
+
   def render("422." <> _type, _assigns) do
     "Unprocessable entity"
   end
