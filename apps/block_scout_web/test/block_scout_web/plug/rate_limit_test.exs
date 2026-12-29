@@ -273,6 +273,28 @@ defmodule BlockScoutWeb.Plug.RateLimitTest do
       assert get_resp_header(second_request, "x-ratelimit-reset") |> hd() |> String.to_integer() > 0
     end
 
+    test "applies the limit of an endpoint to its encoded path", %{conn: conn} do
+      ip = fn limit -> %{ip: %{period: 60_000, limit: limit}} end
+
+      config = %{
+        static_match: %{"api/v2/transactions" => ip.(1), "default" => ip.(100)},
+        parametrized_match: %{["api", "v2", "tokens", ":param", "counters"] => ip.(2)},
+        wildcard_match: %{{["api", "v2", "main-page"], 3} => ip.(3)}
+      }
+
+      :persistent_term.put(:rate_limit_config, config)
+
+      for {path, encoded_path, limit} <- [
+            {"/api/v2/transactions", "/api/v2/%74ransactions", "1"},
+            {"/api/v2/tokens/0x1/counters", "/api/%762/tokens/0x1/%63ounters", "2"},
+            {"/api/v2/main-page/blocks", "/api/v2/%6dain-page/blocks", "3"},
+            {"/api/v2/blocks", "/api/v2/%62locks", "100"}
+          ] do
+        assert conn |> get(path) |> get_resp_header("x-ratelimit-limit") == [limit]
+        assert conn |> get(encoded_path) |> get_resp_header("x-ratelimit-limit") == [limit]
+      end
+    end
+
     test "falls back to default config", %{conn: conn} do
       config = %{
         static_match: %{

@@ -9,16 +9,18 @@ defmodule BlockScoutWeb.Plug.RateLimit do
   def init(opts), do: opts
 
   def call(conn, _opts) do
-    config = fetch_rate_limit_config(conn)
+    # The router matches decoded segments
+    path = Enum.map(conn.path_info, &URI.decode/1)
+    config = fetch_rate_limit_config(path)
 
     conn
-    |> handle_call(config)
+    |> handle_call(path, config)
     |> case do
       {:deny, _time_to_reset, _limit, _period} = result ->
         conn
         |> set_rate_limit_headers(result)
         |> set_rate_limit_headers_for_frontend(config)
-        |> AccessHelper.handle_rate_limit_deny(!api_v2?(conn))
+        |> AccessHelper.handle_rate_limit_deny(!api_v2?(path))
 
       result ->
         conn
@@ -68,22 +70,21 @@ defmodule BlockScoutWeb.Plug.RateLimit do
     |> Conn.put_resp_header("bypass-429-option", option)
   end
 
-  defp handle_call(conn, config) do
-    if graphql?(conn) do
+  defp handle_call(conn, path, config) do
+    if graphql?(path) do
       RateLimit.check_rate_limit_graphql(conn, 1)
     else
       RateLimit.rate_limit_with_config(conn, config)
     end
   end
 
-  defp fetch_rate_limit_config(conn) do
-    request_path = request_path(conn)
+  defp fetch_rate_limit_config(path) do
     config = :persistent_term.get(:rate_limit_config)
 
-    if res = config[:static_match][request_path] do
+    if res = config[:static_match][Enum.join(path, "/")] do
       res
     else
-      find_endpoint_config(config, conn.path_info) || config[:static_match]["default"]
+      find_endpoint_config(config, path) || config[:static_match]["default"]
     end
   end
 
@@ -101,20 +102,10 @@ defmodule BlockScoutWeb.Plug.RateLimit do
       |> elem(1)
   end
 
-  # The GraphQL routes are forwards, which answer longer paths too, and the router matches decoded segments
-  defp graphql?(conn) do
-    case conn.path_info |> Enum.take(3) |> Enum.map(&URI.decode/1) do
-      ["graphiql" | _] -> true
-      path -> path == ["api", "v1", "graphql"]
-    end
-  end
+  # The GraphQL routes are forwards, which answer longer paths too
+  defp graphql?(["api", "v1", "graphql" | _]), do: true
+  defp graphql?(["graphiql" | _]), do: true
+  defp graphql?(_path), do: false
 
-  defp request_path(conn) do
-    Enum.join(conn.path_info, "/")
-  end
-
-  defp api_v2?(conn) do
-    path_part = conn.path_info |> Enum.take(2)
-    path_part == ["api", "v2"] or path_part == ["api", "account"]
-  end
+  defp api_v2?(path), do: Enum.take(path, 2) in [["api", "v2"], ["api", "account"]]
 end
