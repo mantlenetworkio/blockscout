@@ -65,6 +65,31 @@ defmodule Explorer.Chain.ScaledUi.AnnotatorTest do
       assert_receive {[:explorer, :scaled_ui, :event_missing], %{count: 1}, %{}}
     end
 
+    test "keeps the transfers that are not ERC-20 as they are" do
+      address = insert(:address)
+
+      events = %{
+        updates: [updated(address, 100, 1, 100, 0, @scale, 100)],
+        capability_rows: [capability(address, 100)],
+        block_timestamps: %{100 => DateTime.from_unix!(100)}
+      }
+
+      erc20 = transfer(address, 100, 2, 10, 10)
+      base = Map.drop(erc20, [:amount, :ui_value])
+
+      others = [
+        Map.merge(base, %{token_type: "ERC-721", token_ids: [1], log_index: 3}),
+        Map.merge(base, %{token_type: "ERC-1155", token_ids: [1], amount: 5, log_index: 4}),
+        Map.merge(base, %{token_type: "ERC-1155", token_ids: [1, 2], amounts: [5, 6], log_index: 5}),
+        Map.merge(base, %{token_type: "ERC-404", token_ids: [1], amounts: [], log_index: 6}),
+        Map.merge(base, %{token_type: "ERC-7984", token_ids: nil, amount: nil, log_index: 7})
+      ]
+
+      assert Annotator.annotate(others, events) == others
+
+      assert [%{ui_amount_status: "ok"} | ^others] = Annotator.annotate([erc20 | others], events)
+    end
+
     test "uses an in-batch multiplier update for a later transfer" do
       address = insert(:address)
 

@@ -33,6 +33,7 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
   end
 
   @type event :: ScaledUiMultiplierUpdate.t() | map()
+  @type point :: {block_number :: integer(), log_index :: integer(), block_timestamp :: Decimal.t()}
 
   @doc "Replays events in block and log order into a summary."
   @spec replay([event()]) :: Summary.t()
@@ -60,13 +61,21 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
   @doc "Returns the trusted multiplier immediately before a block and log position."
   @spec multiplier_at([event()], integer(), integer(), Decimal.t()) :: Decimal.t() | nil
   def multiplier_at(events, block_number, log_index, block_timestamp) when is_list(events) do
-    summary =
-      events
-      |> Enum.filter(&(event_position(&1) < {block_number, log_index}))
-      |> replay()
-      |> settle(block_timestamp)
+    point = {block_number, log_index, block_timestamp}
 
-    if summary.timeline_status == "ok", do: summary.base_multiplier
+    events |> multipliers_at([point]) |> Map.fetch!(point)
+  end
+
+  @doc """
+  Returns the trusted multiplier immediately before each of the `{block_number, log_index, block_timestamp}` points.
+
+  The events are sorted and replayed once for all the points, because a contract can emit any number of them.
+  """
+  @spec multipliers_at([event()], [point()]) :: %{point() => Decimal.t() | nil}
+  def multipliers_at(events, points) when is_list(events) and is_list(points) do
+    events
+    |> Enum.sort_by(&event_position/1)
+    |> replay_to_points(Enum.sort_by(points, &point_position/1), %Summary{}, %{})
   end
 
   @doc "Returns a state summary's multiplier at the supplied canonical head timestamp."
@@ -80,6 +89,32 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
     else
       _ -> :unknown
     end
+  end
+
+  defp replay_to_points(_events, [], _summary, multipliers), do: multipliers
+
+  defp replay_to_points([], points, summary, multipliers), do: put_multipliers(multipliers, points, summary)
+
+  defp replay_to_points([event | later_events] = events, points, summary, multipliers) do
+    {reached, points} = Enum.split_while(points, &(point_position(&1) <= event_position(event)))
+    multipliers = put_multipliers(multipliers, reached, summary)
+
+    case events do
+      [first, second | rest] ->
+        if overwrite_pair?(first, second),
+          do: replay_to_points(rest, points, replay_events([first, second], summary), multipliers),
+          else: replay_to_points(later_events, points, replay_events([event], summary), multipliers)
+
+      [event] ->
+        replay_to_points([], points, replay_events([event], summary), multipliers)
+    end
+  end
+
+  defp put_multipliers(multipliers, points, summary) do
+    Enum.reduce(points, multipliers, fn {_block_number, _log_index, block_timestamp} = point, multipliers ->
+      settled = settle(summary, block_timestamp)
+      Map.put(multipliers, point, if(settled.timeline_status == "ok", do: settled.base_multiplier))
+    end)
   end
 
   defp replay_events([], summary), do: summary
@@ -256,6 +291,7 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
 
   defp event_position(event), do: {Map.get(event, :block_number), Map.get(event, :log_index)}
   defp event_timestamp(event), do: Map.get(event, :block_timestamp)
+  defp point_position({block_number, log_index, _block_timestamp}), do: {block_number, log_index}
 
   defp decimal_equal?(%Decimal{} = left, %Decimal{} = right), do: Decimal.equal?(left, right)
   defp decimal_equal?(_left, _right), do: false

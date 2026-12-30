@@ -46,8 +46,15 @@ defmodule Explorer.Chain.ScaledUi.Annotator do
       |> merge_batch_events(Map.get(batch_events, :updates, []))
 
     block_timestamps = Map.get(batch_events, :block_timestamps, %{})
+    multipliers = load_multipliers(transfers, boundaries, events_by_token, block_timestamps)
 
-    annotated_transfers = Enum.map(transfers, &annotate_transfer(&1, boundaries, events_by_token, block_timestamps))
+    # a contract can emit ERC-8056 events next to transfers of other standards, which have no single amount to scale
+    annotated_transfers =
+      Enum.map(transfers, fn transfer ->
+        if scaled_ui_candidate?(transfer),
+          do: annotate_transfer(transfer, boundaries, multipliers),
+          else: transfer
+      end)
 
     emit_event_missing_determinations(annotated_transfers)
     annotated_transfers
@@ -107,7 +114,7 @@ defmodule Explorer.Chain.ScaledUi.Annotator do
     |> Map.values()
   end
 
-  defp annotate_transfer(transfer, boundaries, events_by_token, block_timestamps) do
+  defp annotate_transfer(transfer, boundaries, multipliers) do
     token_hash = hash_key(transfer.token_contract_address_hash)
 
     case Map.get(boundaries, token_hash) do
@@ -118,28 +125,29 @@ defmodule Explorer.Chain.ScaledUi.Annotator do
         Map.merge(transfer, %{ui_value: nil, ui_multiplier: nil, ui_amount_status: nil})
 
       _capability_block ->
-        multiplier =
-          multiplier_at(
-            Map.get(events_by_token, token_hash, []),
-            transfer,
-            Map.get(block_timestamps, transfer.block_number)
-          )
-
+        multiplier = Map.get(multipliers, {token_hash, transfer.block_number, transfer.log_index})
         status = Status.judge(transfer.amount, Map.get(transfer, :ui_value), multiplier)
 
         Map.merge(transfer, %{ui_multiplier: multiplier, ui_amount_status: Atom.to_string(status)})
     end
   end
 
-  defp multiplier_at(_events, _transfer, nil), do: nil
-
-  defp multiplier_at(events, transfer, block_timestamp) do
-    Timeline.multiplier_at(
-      events,
-      transfer.block_number,
-      transfer.log_index,
-      decimal_timestamp(block_timestamp)
-    )
+  defp load_multipliers(transfers, boundaries, events_by_token, block_timestamps) do
+    transfers
+    |> Enum.filter(&(scaled_ui_candidate?(&1) and not is_nil(block_timestamps[&1.block_number])))
+    |> Enum.group_by(&hash_key(&1.token_contract_address_hash), fn transfer ->
+      {transfer.block_number, transfer.log_index, decimal_timestamp(block_timestamps[transfer.block_number])}
+    end)
+    |> Map.take(Map.keys(boundaries))
+    |> Enum.flat_map(fn {token_hash, points} ->
+      events_by_token
+      |> Map.get(token_hash, [])
+      |> Timeline.multipliers_at(points)
+      |> Enum.map(fn {{block_number, log_index, _timestamp}, multiplier} ->
+        {{token_hash, block_number, log_index}, multiplier}
+      end)
+    end)
+    |> Map.new()
   end
 
   defp decimal_timestamp(%Decimal{} = timestamp), do: timestamp

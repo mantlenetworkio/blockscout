@@ -447,11 +447,9 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
     ui_events = load_ui_events(prepared.token_contract_address_hash, transaction_keys)
     {matches, _orphan_count} = TransferPairing.pair(transfers, ui_events)
 
-    updates =
-      Enum.map(
-        transfer_rows,
-        &transfer_update(&1, matches, multiplier_updates)
-      )
+    multipliers = Timeline.multipliers_at(multiplier_updates, Enum.map(transfer_rows, &timeline_point/1))
+
+    updates = Enum.map(transfer_rows, &transfer_update(&1, matches, multipliers))
 
     emit_event_missing_determinations(updates)
 
@@ -550,17 +548,14 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
     |> Enum.unzip()
   end
 
-  defp transfer_update(%{transfer: transfer, block_timestamp: timestamp}, matches, events) do
+  defp timeline_point(%{transfer: transfer, block_timestamp: timestamp}) do
+    {transfer.block_number, transfer.log_index, timestamp |> DateTime.to_unix() |> Decimal.new()}
+  end
+
+  defp transfer_update(%{transfer: transfer} = transfer_row, matches, multipliers) do
     key = update_key(transfer)
     ui_value = Map.get(matches, TransferPairing.transfer_key(transfer))
-
-    multiplier =
-      Timeline.multiplier_at(
-        events,
-        transfer.block_number,
-        transfer.log_index,
-        timestamp |> DateTime.to_unix() |> Decimal.new()
-      )
+    multiplier = Map.fetch!(multipliers, timeline_point(transfer_row))
 
     status = transfer.amount |> Status.judge(ui_value, multiplier) |> Atom.to_string()
 

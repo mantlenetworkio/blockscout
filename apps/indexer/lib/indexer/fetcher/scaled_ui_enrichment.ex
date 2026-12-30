@@ -146,12 +146,16 @@ defmodule Indexer.Fetcher.ScaledUiEnrichment do
   def enrich_candidates(candidates) when is_list(candidates) do
     events_by_token = load_events(candidates)
 
+    multipliers_by_token =
+      candidates
+      |> Enum.group_by(& &1.token_contract_address_hash, &timeline_point/1)
+      |> Map.new(fn {token_hash, points} ->
+        {token_hash, events_by_token |> Map.get(token_hash, []) |> Timeline.multipliers_at(points)}
+      end)
+
     updates =
       Enum.flat_map(candidates, fn candidate ->
-        events = Map.get(events_by_token, candidate.token_contract_address_hash, [])
-        timestamp = Decimal.new(DateTime.to_unix(candidate.block_timestamp))
-
-        case Timeline.multiplier_at(events, candidate.block_number, candidate.log_index, timestamp) do
+        case multipliers_by_token[candidate.token_contract_address_hash][timeline_point(candidate)] do
           %Decimal{} = multiplier ->
             [
               %{
@@ -169,6 +173,10 @@ defmodule Indexer.Fetcher.ScaledUiEnrichment do
       end)
 
     update_transfers(updates)
+  end
+
+  defp timeline_point(candidate) do
+    {candidate.block_number, candidate.log_index, candidate.block_timestamp |> DateTime.to_unix() |> Decimal.new()}
   end
 
   defp load_events(candidates) do

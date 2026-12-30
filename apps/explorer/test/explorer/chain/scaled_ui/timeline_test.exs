@@ -144,6 +144,51 @@ defmodule Explorer.Chain.ScaledUi.TimelineTest do
     end
   end
 
+  describe "multipliers_at/2" do
+    test "returns the multiplier of every point, whatever the order of events and points" do
+      events = [
+        overwritten(3, 6, 300, 2_000, 400, 3_000, 500, "overwrite"),
+        updated(1, 1, 100, 0, 1_000, 100),
+        updated(3, 5, 300, 1_000, 3_000, 500, "overwrite"),
+        updated(2, 1, 200, 1_000, 2_000, 400),
+        updated(7, 1, 700, 999, 4_000, 700)
+      ]
+
+      points = [
+        {7, 2, d(700)},
+        {1, 0, d(100)},
+        {6, 1, d(600)},
+        {1, 2, d(100)},
+        {4, 1, d(499)},
+        {2, 5, d(399)}
+      ]
+
+      multipliers = Timeline.multipliers_at(events, points)
+
+      assert map_size(multipliers) == 6
+      assert multipliers[{1, 0, d(100)}] == nil
+      assert_decimal(multipliers[{1, 2, d(100)}], 1_000)
+      assert_decimal(multipliers[{2, 5, d(399)}], 1_000)
+      assert_decimal(multipliers[{4, 1, d(499)}], 1_000)
+      assert_decimal(multipliers[{6, 1, d(600)}], 3_000)
+      assert multipliers[{7, 2, d(700)}] == nil
+    end
+
+    @tag timeout: 10_000
+    test "replays a long timeline once for all the points" do
+      events = for block <- 1..20_000, do: updated(block, 1, block, min(block - 1, 1), 1, block)
+      points = for log_index <- 1..2_000, do: {20_001, log_index, d(20_001)}
+
+      multipliers = Timeline.multipliers_at(events, points)
+
+      assert map_size(multipliers) == 2_000
+
+      assert Enum.all?(multipliers, fn {_point, multiplier} ->
+               Decimal.equal?(multiplier, d(1))
+             end)
+    end
+  end
+
   describe "current_multiplier/2" do
     test "returns the base without pending state" do
       state = %{base_multiplier: d(1_000), pending_multiplier: nil, pending_effective_at: nil, timeline_status: "ok"}
