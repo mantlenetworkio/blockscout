@@ -8,8 +8,7 @@ defmodule Explorer.Chain.ScaledUi.Annotator do
 
   import Ecto.Query, only: [from: 2]
 
-  alias Explorer.Chain.ScaledUi.{Status, Timeline, TokenState}
-  alias Explorer.Chain.ScaledUiMultiplierUpdate
+  alias Explorer.Chain.ScaledUi.{Status, Timeline, TimelineReader, TokenState}
   alias Explorer.Repo
 
   @type batch_events :: %{
@@ -40,13 +39,30 @@ defmodule Explorer.Chain.ScaledUi.Annotator do
       |> Map.keys()
       |> Enum.filter(&MapSet.member?(candidate_token_keys, &1))
 
+    updates = Map.get(batch_events, :updates, [])
+    {from_block, to_block} = (transfers ++ updates) |> Enum.map(& &1.block_number) |> Enum.min_max()
+    summaries = TimelineReader.summaries_before(Repo, Enum.map(timeline_token_hashes, &{&1, {from_block, 0}}))
+
     events_by_token =
-      timeline_token_hashes
-      |> load_events()
-      |> merge_batch_events(Map.get(batch_events, :updates, []))
+      Repo
+      |> TimelineReader.events_between(timeline_token_hashes, from_block, to_block)
+      |> merge_batch_events(updates)
 
     block_timestamps = Map.get(batch_events, :block_timestamps, %{})
-    multipliers = load_multipliers(transfers, boundaries, events_by_token, block_timestamps)
+
+    multipliers =
+      transfers
+      |> timeline_points(block_timestamps)
+      |> Map.take(timeline_token_hashes)
+      |> Enum.flat_map(fn {token_hash, points} ->
+        events_by_token
+        |> Map.get(token_hash, [])
+        |> Timeline.multipliers_at(points, Map.fetch!(summaries, {token_hash, {from_block, 0}}))
+        |> Enum.map(fn {{block_number, log_index, _timestamp}, multiplier} ->
+          {{token_hash, block_number, log_index}, multiplier}
+        end)
+      end)
+      |> Map.new()
 
     # a contract can emit ERC-8056 events next to transfers of other standards, which have no single amount to scale
     annotated_transfers =
@@ -68,17 +84,6 @@ defmodule Explorer.Chain.ScaledUi.Annotator do
     )
     |> Repo.all()
     |> Map.new(&{hash_key(&1.token_contract_address_hash), &1})
-  end
-
-  defp load_events([]), do: %{}
-
-  defp load_events(token_hashes) do
-    from(event in ScaledUiMultiplierUpdate,
-      where: event.token_contract_address_hash in ^token_hashes,
-      order_by: [asc: event.block_number, asc: event.log_index]
-    )
-    |> Repo.all()
-    |> Enum.group_by(&hash_key(&1.token_contract_address_hash))
   end
 
   defp batch_capability_boundaries(rows) do
@@ -132,22 +137,12 @@ defmodule Explorer.Chain.ScaledUi.Annotator do
     end
   end
 
-  defp load_multipliers(transfers, boundaries, events_by_token, block_timestamps) do
+  defp timeline_points(transfers, block_timestamps) do
     transfers
     |> Enum.filter(&(scaled_ui_candidate?(&1) and not is_nil(block_timestamps[&1.block_number])))
     |> Enum.group_by(&hash_key(&1.token_contract_address_hash), fn transfer ->
       {transfer.block_number, transfer.log_index, decimal_timestamp(block_timestamps[transfer.block_number])}
     end)
-    |> Map.take(Map.keys(boundaries))
-    |> Enum.flat_map(fn {token_hash, points} ->
-      events_by_token
-      |> Map.get(token_hash, [])
-      |> Timeline.multipliers_at(points)
-      |> Enum.map(fn {{block_number, log_index, _timestamp}, multiplier} ->
-        {{token_hash, block_number, log_index}, multiplier}
-      end)
-    end)
-    |> Map.new()
   end
 
   defp decimal_timestamp(%Decimal{} = timestamp), do: timestamp

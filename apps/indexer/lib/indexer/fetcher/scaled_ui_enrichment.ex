@@ -9,9 +9,9 @@ defmodule Indexer.Fetcher.ScaledUiEnrichment do
 
   import Ecto.Query
 
-  alias Explorer.Chain.{Block, Hash, ScaledUiMultiplierUpdate, TokenTransfer}
+  alias Explorer.Chain.{Block, Hash, TokenTransfer}
   alias Explorer.Chain.Cache.BackgroundMigrations
-  alias Explorer.Chain.ScaledUi.{BackfillGap, Status, Timeline, TokenState}
+  alias Explorer.Chain.ScaledUi.{BackfillGap, Status, TimelineReader, TokenState}
   alias Explorer.Migrator.ScaledUiBackfill
   alias Explorer.Repo
 
@@ -144,18 +144,14 @@ defmodule Indexer.Fetcher.ScaledUiEnrichment do
   def enrich_candidates([]), do: {:ok, 0}
 
   def enrich_candidates(candidates) when is_list(candidates) do
-    events_by_token = load_events(candidates)
-
-    multipliers_by_token =
-      candidates
-      |> Enum.group_by(& &1.token_contract_address_hash, &timeline_point/1)
-      |> Map.new(fn {token_hash, points} ->
-        {token_hash, events_by_token |> Map.get(token_hash, []) |> Timeline.multipliers_at(points)}
-      end)
+    token_points = Enum.map(candidates, &{to_string(&1.token_contract_address_hash), timeline_point(&1)})
+    multipliers = TimelineReader.multipliers_at(Repo, token_points, timeout: @timeout)
 
     updates =
-      Enum.flat_map(candidates, fn candidate ->
-        case multipliers_by_token[candidate.token_contract_address_hash][timeline_point(candidate)] do
+      candidates
+      |> Enum.zip(token_points)
+      |> Enum.flat_map(fn {candidate, token_point} ->
+        case multipliers[token_point] do
           %Decimal{} = multiplier ->
             [
               %{
@@ -177,20 +173,6 @@ defmodule Indexer.Fetcher.ScaledUiEnrichment do
 
   defp timeline_point(candidate) do
     {candidate.block_number, candidate.log_index, candidate.block_timestamp |> DateTime.to_unix() |> Decimal.new()}
-  end
-
-  defp load_events(candidates) do
-    token_hashes = candidates |> Enum.map(& &1.token_contract_address_hash) |> Enum.uniq()
-
-    from(update in ScaledUiMultiplierUpdate,
-      join: block in Block,
-      on: block.hash == update.block_hash,
-      where: update.token_contract_address_hash in ^token_hashes,
-      where: block.consensus == true,
-      order_by: [asc: update.token_contract_address_hash, asc: update.block_number, asc: update.log_index]
-    )
-    |> Repo.all(timeout: @timeout)
-    |> Enum.group_by(& &1.token_contract_address_hash)
   end
 
   defp update_transfers([]), do: {:ok, 0}

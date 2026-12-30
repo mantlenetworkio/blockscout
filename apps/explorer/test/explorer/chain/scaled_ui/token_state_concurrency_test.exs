@@ -180,7 +180,7 @@ defmodule Explorer.Chain.ScaledUi.TokenStateConcurrencyTest do
       insert(:block,
         hash: random_hash(32),
         miner: miner,
-        number: :erlang.unique_integer([:positive]),
+        number: :erlang.unique_integer([:positive, :monotonic]),
         parent_hash: random_hash(32)
       )
 

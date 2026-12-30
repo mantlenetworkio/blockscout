@@ -14,7 +14,6 @@ defmodule BlockScoutWeb.API.V2.TokenController do
   alias Explorer.{Chain, PagingOptions}
   alias Explorer.Chain.{Address, BridgedToken, Token, Token.Instance}
   alias Explorer.Chain.ScaledUi.Reader, as: ScaledUiReader
-  alias Explorer.Chain.ScaledUi.Timeline
   alias Explorer.Migrator.BackfillMetadataURL
   alias Indexer.Fetcher.OnDemand.NFTCollectionMetadataRefetch, as: NFTCollectionMetadataRefetchOnDemand
   alias Indexer.Fetcher.OnDemand.TokenInstanceMetadataRefetch, as: TokenInstanceMetadataRefetchOnDemand
@@ -226,31 +225,25 @@ defmodule BlockScoutWeb.API.V2.TokenController do
     with {:format, {:ok, address_hash}} <- {:format, Chain.string_to_address_hash(address_hash_string)},
          {:ok, false} <- AccessHelper.restricted_access?(address_hash_string, params),
          {:not_found, true} <- {:not_found, Token.by_contract_address_hash_exists?(address_hash, @api_true)} do
-      repo = Chain.select_repo(@api_true)
+      {results, timeline_status} =
+        @api_true
+        |> Chain.select_repo()
+        |> ScaledUiReader.multiplier_updates_page(
+          address_hash,
+          multiplier_updates_cursor(params),
+          default_paging_options().page_size + 1
+        )
 
-      {events, head_timestamp} = ScaledUiReader.canonical_multiplier_updates_snapshot(repo, address_hash)
-
-      {summary, statuses} =
-        Timeline.classify_events(events, head_timestamp)
-
-      results = page_multiplier_updates(events, multiplier_updates_cursor(params))
       {page, next_page} = split_list_by_page(results)
 
       conn
       |> put_status(200)
       |> render(:scaled_ui_multiplier_updates, %{
-        events: Enum.map(page, &{&1, Map.fetch!(statuses, multiplier_update_position(&1))}),
+        events: page,
         next_page_params: multiplier_updates_next_page_params(page, next_page),
-        timeline_status: summary.timeline_status
+        timeline_status: timeline_status
       })
     end
-  end
-
-  defp page_multiplier_updates(events, cursor) do
-    events
-    |> Enum.reverse()
-    |> Enum.filter(&before_multiplier_updates_cursor?(&1, cursor))
-    |> Enum.take(default_paging_options().page_size + 1)
   end
 
   defp multiplier_updates_cursor(%{block_number: block_number, log_index: log_index}),
@@ -258,19 +251,12 @@ defmodule BlockScoutWeb.API.V2.TokenController do
 
   defp multiplier_updates_cursor(_params), do: nil
 
-  defp before_multiplier_updates_cursor?(_event, nil), do: true
-
-  defp before_multiplier_updates_cursor?(event, cursor),
-    do: multiplier_update_position(event) < cursor
-
   defp multiplier_updates_next_page_params(_page, []), do: nil
 
   defp multiplier_updates_next_page_params(page, _next_page) do
-    event = List.last(page)
+    {event, _status} = List.last(page)
     %{"block_number" => event.block_number, "log_index" => event.log_index}
   end
-
-  defp multiplier_update_position(event), do: {event.block_number, event.log_index}
 
   @doc """
   Handles GET requests to `/api/v2/tokens/:address_hash_param/transfers` endpoint.

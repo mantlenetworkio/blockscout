@@ -13,6 +13,7 @@ defmodule Explorer.Chain.ScaledUi.Reorg do
   def rollback(repo, non_consensus_blocks, options) do
     timeout = Keyword.get(options, :timeout, 60_000)
     block_hashes = Enum.map(non_consensus_blocks, fn {_number, hash} -> hash end)
+    {from_block, to_block} = non_consensus_blocks |> Enum.map(fn {number, _hash} -> number end) |> Enum.min_max()
     topics = event_topics()
 
     affected_token_hashes = affected_token_hashes(repo, block_hashes, topics, timeout)
@@ -23,10 +24,17 @@ defmodule Explorer.Chain.ScaledUi.Reorg do
       timeout: timeout
     )
 
-    capability_rows = canonical_capability_rows(repo, affected_token_hashes, topics, timeout)
+    earlier_capability_rows = earlier_capability_rows(repo, affected_token_hashes, from_block, timeout)
+    later_token_hashes = affected_token_hashes -- Enum.map(earlier_capability_rows, & &1.token_contract_address_hash)
+
+    capability_rows =
+      earlier_capability_rows ++ canonical_capability_rows(repo, later_token_hashes, topics, timeout)
 
     {:ok, removed_token_hashes} =
-      TokenState.replace_capabilities(repo, affected_token_hashes, capability_rows, timeout: timeout)
+      TokenState.replace_capabilities(repo, affected_token_hashes, capability_rows,
+        changed_blocks: {from_block, to_block},
+        timeout: timeout
+      )
 
     {:ok, %{addresses: addresses, removed_token_hashes: removed_token_hashes}}
   end
@@ -69,6 +77,17 @@ defmodule Explorer.Chain.ScaledUi.Reorg do
     |> Enum.flat_map(fn {from, to} -> [from, to] end)
     |> Enum.reject(&is_nil/1)
     |> Enum.uniq()
+  end
+
+  # the first event of these tokens is not in the removed blocks, so there is no need to look for it in all their logs
+  defp earlier_capability_rows(repo, token_hashes, from_block, timeout) do
+    repo.all(
+      from(state in TokenState,
+        where: state.token_contract_address_hash in ^token_hashes and state.capability_block < ^from_block,
+        select: map(state, [:token_contract_address_hash, :capability_block])
+      ),
+      timeout: timeout
+    )
   end
 
   defp canonical_capability_rows(_repo, [], _topics, _timeout), do: []

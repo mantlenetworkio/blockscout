@@ -80,7 +80,9 @@ defmodule Explorer.Chain.ScaledUi.ReaderTest do
 
     on_exit(fn -> :telemetry.detach(handler_id) end)
 
-    assert {[event], head_timestamp} = Reader.canonical_multiplier_updates_snapshot(Repo, token.contract_address_hash)
+    assert {[event], nil, head_timestamp} =
+             Reader.canonical_multiplier_updates_snapshot(Repo, token.contract_address_hash)
+
     assert event.block.hash == block.hash
     assert head_timestamp == Decimal.new(DateTime.to_unix(block.timestamp))
 

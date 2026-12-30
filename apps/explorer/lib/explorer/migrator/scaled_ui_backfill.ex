@@ -17,11 +17,21 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
   import Ecto.Query
 
   alias EthereumJSONRPC.Utility.RangesHelper
-  alias Explorer.Chain.{Block, Hash, InternalTransaction, Log, ScaledUiMultiplierUpdate, TokenTransfer, Transaction}
+  alias Explorer.Chain.{Block, Hash, InternalTransaction, Log, TokenTransfer, Transaction}
   alias Explorer.Chain.Cache.Counters.AddressTabsElementsCount
   alias Explorer.Chain.Import
   alias Explorer.Chain.Import.Runner.ScaledUiMultiplierUpdates
-  alias Explorer.Chain.ScaledUi.{BackfillGap, Events, MultiplierParser, Status, Timeline, TokenState, TransferPairing}
+
+  alias Explorer.Chain.ScaledUi.{
+    BackfillGap,
+    Events,
+    MultiplierParser,
+    Status,
+    TimelineReader,
+    TokenState,
+    TransferPairing
+  }
+
   alias Explorer.Migrator.{FillingMigration, MigrationStatus}
   alias Explorer.Repo
   alias Explorer.Utility.{MassiveBlock, MissingBlockRange}
@@ -240,12 +250,14 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
         persist_coverage_gaps(token_hash, gaps)
 
         if gaps == [] do
-          import_multiplier_updates(canonical_multiplier_log_rows(token_hash, target_head))
+          new_updates = import_multiplier_updates(canonical_multiplier_log_rows(token_hash, target_head))
 
           {:ok, [_]} =
-            TokenState.rebuild(Repo, [
-              %{token_contract_address_hash: token_hash, capability_block: capability_block}
-            ])
+            TokenState.rebuild(
+              Repo,
+              [%{token_contract_address_hash: token_hash, capability_block: capability_block}],
+              updates: new_updates
+            )
 
           state = Repo.get!(TokenState, token_hash, timeout: @timeout)
 
@@ -335,11 +347,13 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
         end
       end)
 
-    {:ok, _updates} =
+    {:ok, new_updates} =
       ScaledUiMultiplierUpdates.insert(Repo, changes, %{
         timeout: @timeout,
         timestamps: Import.timestamps()
       })
+
+    new_updates
   end
 
   defp process_transfer_batches(prepared, cursor, updated_total, cancellation_check) do
@@ -389,11 +403,7 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
           :done
 
         _ ->
-          multiplier_updates =
-            canonical_multiplier_updates(prepared.token_contract_address_hash, prepared.target_head)
-
-          result = backfill_transfer_batch(prepared, transaction_keys, multiplier_updates)
-          {:batch, List.last(transaction_keys), result}
+          {:batch, List.last(transaction_keys), backfill_transfer_batch(prepared, transaction_keys)}
       end
     else
       persist_coverage_gaps(prepared.token_contract_address_hash, gaps)
@@ -441,13 +451,13 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
     Repo.all(query, timeout: @timeout)
   end
 
-  defp backfill_transfer_batch(prepared, transaction_keys, multiplier_updates) do
-    transfer_rows = canonical_transfer_rows(prepared.token_contract_address_hash, transaction_keys)
+  defp backfill_transfer_batch(%{token_contract_address_hash: token_hash}, transaction_keys) do
+    transfer_rows = canonical_transfer_rows(token_hash, transaction_keys)
     transfers = Enum.map(transfer_rows, & &1.transfer)
-    ui_events = load_ui_events(prepared.token_contract_address_hash, transaction_keys)
+    ui_events = load_ui_events(token_hash, transaction_keys)
     {matches, _orphan_count} = TransferPairing.pair(transfers, ui_events)
 
-    multipliers = Timeline.multipliers_at(multiplier_updates, Enum.map(transfer_rows, &timeline_point/1))
+    multipliers = TimelineReader.multipliers_at(Repo, Enum.map(transfer_rows, &timeline_point/1), timeout: @timeout)
 
     updates = Enum.map(transfer_rows, &transfer_update(&1, matches, multipliers))
 
@@ -526,18 +536,6 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
     end)
   end
 
-  defp canonical_multiplier_updates(token_hash, target_head) do
-    from(event in ScaledUiMultiplierUpdate,
-      join: block in Block,
-      on: block.hash == event.block_hash,
-      where: event.token_contract_address_hash == ^token_hash,
-      where: block.consensus == true,
-      where: event.block_number <= ^target_head,
-      order_by: [asc: event.block_number, asc: event.log_index]
-    )
-    |> Repo.all(timeout: @timeout)
-  end
-
   defp dump_transaction_keys(transaction_keys) do
     transaction_keys
     |> Enum.map(fn key ->
@@ -549,7 +547,8 @@ defmodule Explorer.Migrator.ScaledUiBackfill do
   end
 
   defp timeline_point(%{transfer: transfer, block_timestamp: timestamp}) do
-    {transfer.block_number, transfer.log_index, timestamp |> DateTime.to_unix() |> Decimal.new()}
+    point = {transfer.block_number, transfer.log_index, timestamp |> DateTime.to_unix() |> Decimal.new()}
+    {to_string(transfer.token_contract_address_hash), point}
   end
 
   defp transfer_update(%{transfer: transfer} = transfer_row, matches, multipliers) do

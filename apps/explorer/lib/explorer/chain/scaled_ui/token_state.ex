@@ -26,8 +26,8 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
 
   import Ecto.Query, only: [from: 2]
 
-  alias Explorer.Chain.{Address, Hash, ScaledUiMultiplierUpdate, Token}
-  alias Explorer.Chain.ScaledUi.Timeline
+  alias Explorer.Chain.{Address, Hash, Token}
+  alias Explorer.Chain.ScaledUi.{Timeline, TimelineReader}
 
   @timeline_statuses ~w(ok tainted)
 
@@ -68,7 +68,12 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
     |> foreign_key_constraint(:token_contract_address_hash)
   end
 
-  @doc "Rebuilds capability boundaries and multiplier summaries for the supplied token addresses."
+  @doc """
+  Rebuilds capability boundaries and multiplier summaries for the supplied token addresses.
+
+  With the multiplier updates of the same transaction in the `:updates` option, only the summaries that they can change
+  are replayed. Without the option all the events from the capability block of a row on can be new.
+  """
   @spec rebuild(module(), [map()]) :: {:ok, [Hash.Address.t()]}
   def rebuild(repo, capability_rows), do: rebuild(repo, capability_rows, [])
 
@@ -84,8 +89,15 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
       timeout: timeout
     )
 
+    changed_blocks =
+      case Keyword.fetch(options, :updates) do
+        {:ok, updates} -> changed_blocks(updates)
+        :error -> Map.new(rows, &{to_string(&1.token_contract_address_hash), {&1.capability_block, nil}})
+      end
+
     rebuild_states(repo, token_hashes, Map.new(rows, &{&1.token_contract_address_hash, &1.capability_block}),
       capability_mode: :earliest,
+      changed_blocks: changed_blocks,
       now: now,
       timeout: timeout
     )
@@ -93,7 +105,12 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
     {:ok, token_hashes}
   end
 
-  @doc "Rebuilds summaries and replaces capability boundaries after canonical-chain changes."
+  @doc """
+  Rebuilds summaries and replaces capability boundaries after canonical-chain changes.
+
+  The `:changed_blocks` option holds the first and the last block with removed events. An earlier capability block is
+  kept. Without the option any event can have changed.
+  """
   @spec replace_capabilities(module(), [Hash.Address.t()], [map()], keyword()) :: {:ok, [Hash.Address.t()]}
   def replace_capabilities(repo, token_hashes, capability_rows, options \\ []) do
     rows = normalize_capability_rows(capability_rows)
@@ -108,8 +125,11 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
       timeout: timeout
     )
 
+    {first_changed_block, _last_changed_block} = changed_blocks = Keyword.get(options, :changed_blocks, {0, nil})
+
     rebuild_states(repo, token_hashes, capability_blocks,
-      capability_mode: :replace,
+      capability_mode: {:replace_from, first_changed_block},
+      changed_blocks: Map.new(token_hashes, &{to_string(&1), changed_blocks}),
       now: now,
       timeout: timeout
     )
@@ -121,15 +141,27 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
     now = Keyword.fetch!(options, :now)
     timeout = Keyword.fetch!(options, :timeout)
     capability_mode = Keyword.fetch!(options, :capability_mode)
+    changed_blocks = Keyword.fetch!(options, :changed_blocks)
     rows = Enum.map(token_hashes, &%{token_contract_address_hash: &1})
 
     create_placeholders(repo, rows, now, timeout)
 
     states = lock_states(repo, token_hashes, timeout)
-    events_by_token = load_events(repo, token_hashes, timeout)
+
+    changed_states =
+      Enum.flat_map(states, fn state ->
+        case {state.timeline_status, changed_blocks[to_string(state.token_contract_address_hash)]} do
+          # such a state does not tell anything about events that are already there
+          {nil, _changed_blocks} -> [{state, {0, nil}}]
+          {_status, nil} -> []
+          {_status, changed_blocks} -> [{state, changed_blocks}]
+        end
+      end)
+
+    summaries = TimelineReader.replay_changed(repo, changed_states, timeout: timeout)
 
     Enum.each(states, fn state ->
-      summary = Timeline.replay(Map.get(events_by_token, state.token_contract_address_hash, []))
+      summary = summaries[to_string(state.token_contract_address_hash)] || Timeline.state_summary(state)
       incoming_capability_block = capability_blocks[state.token_contract_address_hash]
 
       updated_state =
@@ -152,6 +184,12 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
         )
       end
     end)
+  end
+
+  defp changed_blocks(updates) do
+    updates
+    |> Enum.group_by(&(&1.token_contract_address_hash |> to_string() |> String.downcase()), & &1.block_number)
+    |> Map.new(fn {token_hash, block_numbers} -> {token_hash, Enum.min_max(block_numbers)} end)
   end
 
   defp normalize_capability_rows(capability_rows) do
@@ -194,27 +232,16 @@ defmodule Explorer.Chain.ScaledUi.TokenState do
     repo.all(query, timeout: timeout)
   end
 
-  defp load_events(repo, token_hashes, timeout) do
-    query =
-      from(event in ScaledUiMultiplierUpdate,
-        where: event.token_contract_address_hash in ^token_hashes,
-        order_by: [
-          asc: event.token_contract_address_hash,
-          asc: event.block_number,
-          asc: event.log_index
-        ]
-      )
-
-    query
-    |> repo.all(timeout: timeout)
-    |> Enum.group_by(& &1.token_contract_address_hash)
-  end
-
   defp earliest_block(nil, incoming), do: incoming
   defp earliest_block(existing, incoming), do: min(existing, incoming)
 
   defp capability_block(:earliest, existing, incoming), do: earliest_block(existing, incoming)
-  defp capability_block(:replace, _existing, incoming), do: incoming
+
+  defp capability_block({:replace_from, first_changed_block}, existing, _incoming)
+       when is_integer(existing) and existing < first_changed_block,
+       do: existing
+
+  defp capability_block({:replace_from, _first_changed_block}, _existing, incoming), do: incoming
 
   defp hash_sort_key(%Hash{bytes: bytes}), do: bytes
 

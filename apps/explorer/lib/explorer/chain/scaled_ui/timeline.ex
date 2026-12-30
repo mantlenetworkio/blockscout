@@ -35,27 +35,100 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
   @type event :: ScaledUiMultiplierUpdate.t() | map()
   @type point :: {block_number :: integer(), log_index :: integer(), block_timestamp :: Decimal.t()}
 
-  @doc "Replays events in block and log order into a summary."
-  @spec replay([event()]) :: Summary.t()
-  def replay(events) when is_list(events) do
+  @doc "Replays events in block and log order on top of the summary of the events before them."
+  @spec replay([event()], Summary.t()) :: Summary.t()
+  def replay(events, summary \\ %Summary{}) when is_list(events) do
     events
     |> Enum.sort_by(&event_position/1)
-    |> replay_events(%Summary{})
+    |> replay_events(summary)
   end
 
-  @doc "Returns the replayed summary and display status for each event position."
+  @doc """
+  Replays one page of a longer timeline, of which only the events up to `last_changed_block` differ from the ones that
+  the persisted state was built from.
+
+  Halts with the summary of the whole timeline as soon as it is known: at the first event that breaks the timeline, or
+  at an event after the changed ones that both timelines accept, because everything after it is the same in both. The
+  last event is returned instead of replayed, because the next page can complete it to an overwrite pair.
+  """
+  @spec replay_page([event()], Summary.t(), TokenState.t() | nil, integer() | nil) ::
+          {:cont, Summary.t(), [event()]} | {:halt, Summary.t()}
+  def replay_page(_events, %Summary{timeline_status: "tainted"} = summary, _state, _last_changed_block),
+    do: {:halt, summary}
+
+  def replay_page([event, _next_event | _] = events, summary, state, last_changed_block) do
+    {summary, later_events} = replay_next(events, summary)
+
+    if rejoined?(summary, event, state, last_changed_block),
+      do: {:halt, state_summary(state)},
+      else: replay_page(later_events, summary, state, last_changed_block)
+  end
+
+  def replay_page(events, summary, _state, _last_changed_block), do: {:cont, summary, events}
+
+  @doc "Returns the summary that is persisted in a token state."
+  @spec state_summary(TokenState.t() | nil) :: Summary.t()
+  def state_summary(nil), do: %Summary{}
+
+  def state_summary(state) do
+    struct(
+      Summary,
+      Map.take(state, [
+        :base_multiplier,
+        :pending_multiplier,
+        :pending_effective_at,
+        :timeline_status,
+        :tainted_from_block
+      ])
+    )
+  end
+
+  @doc """
+  Returns the summary of all the events before a block and log position from only the last ones of them.
+
+  Without the events before `last_events` (`complete?` is false), the persisted state of the token has to confirm that
+  the timeline is intact up to the position. The last schedule then holds the whole summary: every event repeats the
+  multiplier it replaces. A replaced multiplier of zero counts as unknown, as the event does not tell whether a
+  multiplier was ever in effect.
+  """
+  @spec summarize([event()], boolean(), TokenState.t() | nil, {integer(), integer()}) :: Summary.t()
+  def summarize(last_events, true, _state, _position), do: replay(last_events)
+
+  def summarize(last_events, false, state, position) do
+    with true <- intact_before?(state, position),
+         {later_events, [updated | earlier_events]} <-
+           last_events
+           |> Enum.sort_by(&event_position/1, :desc)
+           |> Enum.split_while(&(Map.get(&1, :event_type) != "updated")) do
+      old_multiplier = Map.get(updated, :old_multiplier)
+
+      %Summary{
+        base_multiplier: if(decimal_equal?(old_multiplier, Decimal.new(0)), do: nil, else: old_multiplier),
+        base_source: settled_source(earlier_events, updated)
+      }
+      |> mark_ok()
+      |> schedule(
+        Map.get(updated, :new_multiplier),
+        Map.get(updated, :effective_at),
+        event_timestamp(updated),
+        schedule_source(updated, later_events)
+      )
+    else
+      _ -> %{state_summary(state) | timeline_status: "tainted"}
+    end
+  end
+
+  @doc "Returns the settled summary and the display status for each event position."
   @spec classify_events([event()], Decimal.t()) :: {Summary.t(), map()}
-  def classify_events(events, head_timestamp) when is_list(events) do
-    sorted_events = Enum.sort_by(events, &event_position/1)
+  def classify_events(events, head_timestamp) when is_list(events),
+    do: classify_events(events, replay(events), head_timestamp)
 
-    summary =
-      sorted_events
-      |> replay_events(%Summary{})
-      |> settle(head_timestamp)
+  @doc "Same as `classify_events/2`, for the last events of a timeline with a known summary."
+  @spec classify_events([event()], Summary.t(), Decimal.t()) :: {Summary.t(), map()}
+  def classify_events(events, summary, head_timestamp) when is_list(events) do
+    settled = settle(summary, head_timestamp)
 
-    statuses = Map.new(sorted_events, &{event_position(&1), event_status(&1, summary)})
-
-    {summary, statuses}
+    {settled, Map.new(events, &{event_position(&1), event_status(&1, settled)})}
   end
 
   @doc "Returns the trusted multiplier immediately before a block and log position."
@@ -69,13 +142,14 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
   @doc """
   Returns the trusted multiplier immediately before each of the `{block_number, log_index, block_timestamp}` points.
 
-  The events are sorted and replayed once for all the points, because a contract can emit any number of them.
+  The events are sorted and replayed once for all the points, because a contract can emit any number of them. The
+  replay starts from the summary of the events before the given ones.
   """
-  @spec multipliers_at([event()], [point()]) :: %{point() => Decimal.t() | nil}
-  def multipliers_at(events, points) when is_list(events) and is_list(points) do
+  @spec multipliers_at([event()], [point()], Summary.t()) :: %{point() => Decimal.t() | nil}
+  def multipliers_at(events, points, summary \\ %Summary{}) when is_list(events) and is_list(points) do
     events
     |> Enum.sort_by(&event_position/1)
-    |> replay_to_points(Enum.sort_by(points, &point_position/1), %Summary{}, %{})
+    |> replay_to_points(Enum.sort_by(points, &point_position/1), summary, %{})
   end
 
   @doc "Returns a state summary's multiplier at the supplied canonical head timestamp."
@@ -95,19 +169,12 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
 
   defp replay_to_points([], points, summary, multipliers), do: put_multipliers(multipliers, points, summary)
 
-  defp replay_to_points([event | later_events] = events, points, summary, multipliers) do
+  defp replay_to_points([event | _] = events, points, summary, multipliers) do
     {reached, points} = Enum.split_while(points, &(point_position(&1) <= event_position(event)))
     multipliers = put_multipliers(multipliers, reached, summary)
+    {summary, later_events} = replay_next(events, summary)
 
-    case events do
-      [first, second | rest] ->
-        if overwrite_pair?(first, second),
-          do: replay_to_points(rest, points, replay_events([first, second], summary), multipliers),
-          else: replay_to_points(later_events, points, replay_events([event], summary), multipliers)
-
-      [event] ->
-        replay_to_points([], points, replay_events([event], summary), multipliers)
-    end
+    replay_to_points(later_events, points, summary, multipliers)
   end
 
   defp put_multipliers(multipliers, points, summary) do
@@ -118,34 +185,33 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
   end
 
   defp replay_events([], summary), do: summary
-  defp replay_events(_events, %Summary{timeline_status: "tainted"} = summary), do: summary
 
-  defp replay_events([first, second | rest], summary) do
-    if overwrite_pair?(first, second) do
-      first
-      |> event_timestamp()
-      |> then(&settle(summary, &1))
-      |> apply_overwrite_pair(first, second)
-      |> then(&replay_events(rest, &1))
-    else
-      replay_single_event(first, [second | rest], summary)
+  defp replay_events(events, summary) do
+    case replay_next(events, summary) do
+      {%Summary{timeline_status: "tainted"} = tainted, _later_events} -> tainted
+      {summary, later_events} -> replay_events(later_events, summary)
     end
   end
 
-  defp replay_events([event], summary), do: replay_single_event(event, [], summary)
+  # replays one event or overwrite pair and returns the events after it
+  defp replay_next(events, %Summary{timeline_status: "tainted"} = summary), do: {summary, tl(events)}
 
-  defp replay_single_event(event, rest, summary) do
+  defp replay_next([event | later_events], summary) do
     summary = settle(summary, event_timestamp(event))
 
-    next_summary =
-      case Map.get(event, :event_type) do
-        "updated" -> apply_updated(summary, event)
-        "overwritten" -> taint(summary, event)
-        _ -> taint(summary, event)
-      end
+    case later_events do
+      [second | rest] ->
+        if overwrite_pair?(event, second),
+          do: {apply_overwrite_pair(summary, event, second), rest},
+          else: {apply_single_event(summary, event), later_events}
 
-    replay_events(rest, next_summary)
+      [] ->
+        {apply_single_event(summary, event), []}
+    end
   end
+
+  defp apply_single_event(summary, %{event_type: "updated"} = event), do: apply_updated(summary, event)
+  defp apply_single_event(summary, event), do: taint(summary, event)
 
   defp apply_updated(%Summary{} = summary, event) do
     cond do
@@ -192,6 +258,40 @@ defmodule Explorer.Chain.ScaledUi.Timeline do
       Map.get(first, :transaction_hash) == Map.get(second, :transaction_hash) and
       Map.get(first, :block_number) == Map.get(second, :block_number) and
       Map.get(second, :log_index) == Map.get(first, :log_index) + 1
+  end
+
+  # the state does not tell which event of the block has broken the timeline
+  defp intact_before?(%{timeline_status: "ok"}, _position), do: true
+  defp intact_before?(%{tainted_from_block: block}, position) when is_integer(block), do: {block, 0} >= position
+  defp intact_before?(_state, _position), do: false
+
+  defp rejoined?(%Summary{timeline_status: "ok"}, %{block_number: block_number}, state, last_changed_block)
+       when is_integer(last_changed_block) and block_number > last_changed_block,
+       do: intact_before?(state, {block_number + 1, 0})
+
+  defp rejoined?(_summary, _event, _state, _last_changed_block), do: false
+
+  # In an intact timeline a schedule that is not in effect at the next update is overwritten by it. Takes the events
+  # from the newest to the oldest one.
+  defp settled_source(events, next_updated) do
+    case Enum.split_while(events, &(Map.get(&1, :event_type) != "updated")) do
+      {later_events, [updated | earlier_events]} ->
+        if decimal_lte?(Map.get(updated, :effective_at), event_timestamp(next_updated)),
+          do: updated |> schedule_source(later_events) |> event_position(),
+          else: settled_source(earlier_events, updated)
+
+      {_events, []} ->
+        nil
+    end
+  end
+
+  # an overwrite pair is identified by its second event
+  defp schedule_source(updated, later_events) do
+    follower = List.last(later_events)
+
+    if follower && overwrite_pair?(updated, follower) && same_schedule?(updated, follower),
+      do: follower,
+      else: updated
   end
 
   defp order_pair(%{event_type: "updated"} = updated, overwritten), do: {updated, overwritten}

@@ -388,6 +388,17 @@ defmodule BlockScoutWeb.API.V2.TokenControllerTest do
       assert Enum.map(response["items"], & &1["log_index"]) == [1, 0]
       assert Enum.all?(response["items"], &(&1["status"] == "superseded"))
       assert hd(response["items"])["old_multiplier"] == "999"
+
+      # a position after all the possible ones
+      for {block_number, log_index} <- [{100, 4_294_967_296}, {18_446_744_073_709_551_616, 0}] do
+        assert conn
+               |> get("/api/v2/tokens/#{token.contract_address.hash}/scaled-ui-multiplier-updates", %{
+                 "block_number" => block_number,
+                 "log_index" => log_index
+               })
+               |> json_response(200)
+               |> Map.fetch!("items") == response["items"]
+      end
     end
   end
 

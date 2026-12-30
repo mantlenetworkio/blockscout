@@ -279,6 +279,38 @@ defmodule Explorer.Chain.ScaledUi.TimelineTest do
     end
   end
 
+  describe "summarize/4" do
+    setup do
+      events = [
+        updated(1, 1, 100, 0, 1_000, 100),
+        updated(2, 1, 200, 1_000, 2_000, 400),
+        updated(3, 5, 300, 1_000, 3_000, 500, "overwrite"),
+        overwritten(3, 6, 300, 2_000, 400, 3_000, 500, "overwrite")
+      ]
+
+      %{events: events}
+    end
+
+    test "resumes an intact timeline from its last events", %{events: events} do
+      summary = Timeline.replay(events)
+
+      assert Timeline.summarize(events, false, %{timeline_status: "ok"}, {4, 0}) == summary
+      assert Timeline.summarize(events, false, %{timeline_status: "tainted", tainted_from_block: 4}, {4, 0}) == summary
+
+      # without the event that has set the active multiplier only its position is unknown
+      assert Timeline.summarize(Enum.drop(events, 2), false, %{timeline_status: "ok"}, {4, 0}) ==
+               %{summary | base_source: nil}
+    end
+
+    test "does not trust events after the timeline is broken or without a state", %{events: events} do
+      state = %{timeline_status: "tainted", tainted_from_block: 4}
+
+      assert %{timeline_status: "tainted", tainted_from_block: 4} = Timeline.summarize(events, false, state, {4, 1})
+      assert %{timeline_status: "tainted"} = Timeline.summarize(events, false, nil, {4, 0})
+      assert Timeline.summarize(events, true, nil, {4, 0}) == Timeline.replay(events)
+    end
+  end
+
   defp updated(block, log_index, timestamp, old, new, effective_at, transaction_hash \\ "tx") do
     %{
       block_number: block,

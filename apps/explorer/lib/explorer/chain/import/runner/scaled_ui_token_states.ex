@@ -5,6 +5,7 @@ defmodule Explorer.Chain.Import.Runner.ScaledUiTokenStates do
 
   alias Ecto.Multi
   alias Explorer.Chain.{Hash, Import}
+  alias Explorer.Chain.Import.Runner.ScaledUiMultiplierUpdates
   alias Explorer.Chain.ScaledUi.TokenState
   alias Explorer.Prometheus.Instrumenter
 
@@ -32,9 +33,12 @@ defmodule Explorer.Chain.Import.Runner.ScaledUiTokenStates do
   def run(multi, changes_list, options) do
     timeout = options |> Map.get(option_key(), %{}) |> Map.get(:timeout, @timeout)
 
+    # all the updates of the batch, also the ones that have been inserted before
+    updates = options |> Map.get(ScaledUiMultiplierUpdates.option_key(), %{}) |> Map.get(:params, [])
+
     Multi.run(multi, :scaled_ui_token_states, fn repo, _changes ->
       Instrumenter.block_import_stage_runner(
-        fn -> TokenState.rebuild(repo, changes_list, timeout: timeout) end,
+        fn -> TokenState.rebuild(repo, changes_list, updates: updates, timeout: timeout) end,
         :token_referencing,
         :scaled_ui_token_states,
         :rebuild
