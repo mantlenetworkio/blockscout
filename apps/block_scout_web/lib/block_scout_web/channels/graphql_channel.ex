@@ -15,7 +15,10 @@ defmodule BlockScoutWeb.GraphQLChannel do
   @limits [analyze_complexity: true, max_complexity: @graphql_max_complexity, token_limit: @graphql_token_limit]
 
   @impl true
-  defdelegate join(topic, params, socket), to: AbsintheChannel
+  def join(topic, params, socket) do
+    {:ok, socket} = AbsintheChannel.join(topic, params, socket)
+    {:ok, update_in(socket.assigns.absinthe.opts, &Keyword.merge(&1, @limits))}
+  end
 
   @impl true
   def handle_in("doc", payload, socket) do
@@ -24,9 +27,10 @@ defmodule BlockScoutWeb.GraphQLChannel do
         {:reply, {:error, %{errors: [%{message: "Too many requests"}]}}, socket}
 
       _ ->
-        # Absinthe replaces the options of the socket after each document, so the limits are set again for each one
-        socket = update_in(socket.assigns.absinthe.opts, &Keyword.merge(&1, @limits))
-        AbsintheChannel.handle_in("doc", payload, socket)
+        # Absinthe replaces the options of the socket after each document. The limits would be gone, and after a refused
+        # document also the context that subscriptions need, so the socket keeps the options from `join/3`.
+        {:reply, reply, _socket} = AbsintheChannel.handle_in("doc", payload, socket)
+        {:reply, reply, socket}
     end
   end
 

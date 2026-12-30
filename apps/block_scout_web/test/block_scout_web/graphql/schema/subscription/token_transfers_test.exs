@@ -12,10 +12,17 @@ defmodule BlockScoutWeb.GraphQL.Schema.Subscription.TokenTransfersTest do
       configuration = Application.get_env(:block_scout_web, BlockScoutWeb.Endpoint)
       Application.put_env(:block_scout_web, BlockScoutWeb.Endpoint, pubsub_server: BlockScoutWeb.PubSub)
 
-      :ok
+      graphql_configuration = Application.get_env(:block_scout_web, Api.GraphQL)
+
+      Application.put_env(
+        :block_scout_web,
+        Api.GraphQL,
+        Keyword.put(graphql_configuration, :rate_limit_disabled?, true)
+      )
 
       on_exit(fn ->
         Application.put_env(:block_scout_web, BlockScoutWeb.Endpoint, configuration)
+        Application.put_env(:block_scout_web, Api.GraphQL, graphql_configuration)
       end)
     end
 
@@ -63,6 +70,30 @@ defmodule BlockScoutWeb.GraphQL.Schema.Subscription.TokenTransfersTest do
 
       assert_push("subscription:data", push)
       assert push == expected
+    end
+
+    test "works on a socket whose earlier documents were refused", %{socket: socket} do
+      token_transfer = insert(:token_transfer, transaction: insert(:transaction))
+      field = ~s|token_transfers(token_contract_address_hash: "#{token_transfer.token_contract_address_hash}"|
+
+      for document <- [
+            "{ block(",
+            "{ unknown }",
+            "{ #{field}, first: 1000) { __typename } }",
+            "{" <> String.duplicate("__typename ", 1_001) <> "}"
+          ] do
+        assert_reply(push_doc(socket, document), :error, %{errors: _}, 5_000)
+        assert_reply(push_doc(socket, "subscription { #{field}) { amount } }"), :ok, %{subscriptionId: id}, 5_000)
+
+        Notifier.handle_event({:chain_event, :token_transfers, :realtime, [token_transfer]})
+
+        assert_push("subscription:data", %{
+          subscriptionId: ^id,
+          result: %{data: %{"token_transfers" => [%{"amount" => _}]}}
+        })
+
+        assert_reply(push(socket, "unsubscribe", %{"subscriptionId" => id}), :ok, _, 5_000)
+      end
     end
 
     test "ignores irrelevant tokens", %{socket: socket} do
