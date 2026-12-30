@@ -50,6 +50,7 @@ defmodule Indexer.Transform.TokenTransfers do
       |> Enum.filter(fn log ->
         (log.first_topic == TokenTransfer.weth_deposit_signature() ||
            log.first_topic == TokenTransfer.weth_withdrawal_signature()) &&
+          erc20_shape?(log) &&
           TokenTransfer.whitelisted_weth_contract?(log.address_hash)
       end)
       |> Enum.reduce(initial_acc, &do_parse/2)
@@ -156,6 +157,10 @@ defmodule Indexer.Transform.TokenTransfers do
         []
     end
   end
+
+  # WETH deposits and withdrawals become ERC-20 transfers. The parser takes a log without address topics or
+  # with all the topics for an ERC-721 transfer, which has no amount.
+  defp erc20_shape?(log), do: not is_nil(log.second_topic) and is_nil(log.fourth_topic)
 
   defp drop_repeated_token_transfers(weth_acc, erc_20_721_token_transfers) do
     key_from_tt = fn tt ->

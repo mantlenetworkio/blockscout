@@ -4,6 +4,7 @@ defmodule Indexer.Transform.TokenTransfersTest do
 
   import ExUnit.CaptureLog
 
+  alias Explorer.Chain.TokenTransfer
   alias Indexer.Transform.TokenTransfers
 
   @chain_type Application.compile_env(:explorer, :chain_type)
@@ -578,6 +579,44 @@ defmodule Indexer.Transform.TokenTransfersTest do
       assert TokenTransfers.parse(logs) == expected
 
       Application.put_env(:explorer, Explorer.Chain.TokenTransfer, env)
+    end
+
+    test "skips WETH deposit and withdrawal logs that do not have the ERC-20 shape" do
+      env = Application.get_env(:explorer, Explorer.Chain.TokenTransfer)
+
+      Application.put_env(
+        :explorer,
+        Explorer.Chain.TokenTransfer,
+        Keyword.put(env, :weth_token_transfers_filtering_enabled, false)
+      )
+
+      on_exit(fn -> Application.put_env(:explorer, Explorer.Chain.TokenTransfer, env) end)
+
+      address_topic = "0x000000000000000000000000fb76e9e7d88e308ab530330ed90e84a952570319"
+      word = String.duplicate("0", 63) <> "1"
+
+      valid_log = %{
+        address_hash: "0x0be9e53fd7edac9f859882afdda116645287c629",
+        block_number: 23_704_638,
+        block_hash: "0x8f61c99b0dd1196714ffda5bf979a282e6a62fdd3cff25c291284e6b57de2106",
+        data: "0x" <> word,
+        first_topic: TokenTransfer.weth_deposit_signature(),
+        second_topic: address_topic,
+        third_topic: nil,
+        fourth_topic: nil,
+        index: 1,
+        transaction_hash: "0x185889bc91372106ecf114a4e23f4ee615e131ae3e698078bd5d2ed7e3f55a49"
+      }
+
+      for signature <- [TokenTransfer.weth_deposit_signature(), TokenTransfer.weth_withdrawal_signature()] do
+        all_topics = %{valid_log | first_topic: signature, third_topic: address_topic, fourth_topic: "0x" <> word}
+        only_data = %{valid_log | first_topic: signature, second_topic: nil, data: "0x" <> word <> word <> word}
+
+        assert %{tokens: [], token_transfers: []} = TokenTransfers.parse([all_topics, only_data])
+
+        assert %{token_transfers: [%{token_type: "ERC-20", log_index: 1}]} =
+                 TokenTransfers.parse([%{all_topics | index: 0}, valid_log, %{only_data | index: 2}])
+      end
     end
 
     test "Filters duplicates WETH transfers" do
